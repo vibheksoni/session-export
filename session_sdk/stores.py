@@ -2176,6 +2176,257 @@ def _json_dumps_default(value: object) -> str:
     return json.dumps(value)
 
 
+class AntigravityStore(SessionStore):
+    """Filesystem store for Google Antigravity conversations.
+
+    Antigravity (the Gemini-powered coding agent) keeps three mirrored stores under
+    ``{antigravity_home}``:
+
+    - ``conversations/<uuid>.db``: the authoritative per-session SQLite file with a
+      ``steps`` table of protobuf ``step_payload`` blobs. Older sessions use ``.pb``
+      files instead.
+    - ``conversation_summaries.db``: a global SQLite index (title, workspace_uris,
+      step_count, last_modified_time) over every conversation.
+    - ``brain/<uuid>/.system_generated/logs/transcript.jsonl``: a human-readable
+      JSONL mirror of each step, with ``step_index``, ``source``, ``type``, ``status``,
+      ``created_at``, ``content``, ``thinking``. This is the primary source we read
+      because its text is plain while ``step_payload`` is a Gemini-internal protobuf.
+
+    Listing is driven by ``conversation_summaries.db`` so sessions show up in the
+    order Antigravity itself displays. ``load()`` reads the JSONL transcript when
+    present. ``write()`` is experimental: it writes a new JSONL transcript plus a
+    summary row, but does not synthesize the authoritative protobuf ``.db`` -
+    Antigravity may list the imported session but cannot yet resume it in its UI.
+    """
+
+    provider_name = "antigravity"
+    _SUMMARIES_DB = "conversation_summaries.db"
+
+    def __init__(self, antigravity_home: Path, session_dir: Path | None = None) -> None:
+        self._home = antigravity_home
+        self._session_dir = session_dir
+        self._path_cache: list[Path] | None = None
+        self._id_index: dict[str, Path] | None = None
+
+    @property
+    def root(self) -> Path:
+        return self._home
+
+    @property
+    def _summaries_db(self) -> Path:
+        return self._home / self._SUMMARIES_DB
+
+    @property
+    def _brain_root(self) -> Path:
+        return self._home / "brain"
+
+    def _transcript_path(self, session_id: str) -> Path:
+        base = self._session_dir or self._brain_root
+        return base / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+    def list(self, *, workers: int = 1) -> list[SessionSummary]:
+        if not self._summaries_db.is_file():
+            return []
+        return self._cached(self._summaries_from_db, self._summaries_db)
+
+    def list_metadata(self, *, workers: int = 1) -> list[SessionSummary]:
+        return self.list(workers=workers)
+
+    def load(self, session_id: str) -> NativeSession:
+        path = self._transcript_path(session_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Antigravity transcript not found for {session_id}: {path}")
+        return self._load_file(path)
+
+    def load_path(self, path: Path) -> NativeSession:
+        return self._load_file(path)
+
+    def destination_path(self, session_id: str, cwd: str) -> Path:
+        return self._transcript_path(session_id)
+
+    def write(self, path: Path, records: list[JsonObject], *, overwrite: bool = False) -> None:
+        """Write a transcript.jsonl and an index row in ``conversation_summaries.db``.
+
+        ``records`` are plain Antigravity transcript rows (produced by
+        ``AntigravityRecordBuilder``) with an optional leading ``{"_summary": {...}}``
+        row carrying title / cwd / timestamp / step_count. The authoritative
+        ``conversations/<id>.db`` is not synthesized; Antigravity's UI will list the
+        imported session but resuming it is best-effort.
+        """
+        destination = Path(path)
+        if destination.exists() and not overwrite:
+            raise FileExistsError(f"Antigravity transcript already exists: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        summary: dict[str, object] = {}
+        transcript_rows: list[JsonObject] = []
+        for record in records:
+            if isinstance(record, dict) and "_summary" in record:
+                summary = as_object(record.get("_summary")) or {}
+            elif isinstance(record, dict):
+                transcript_rows.append(record)
+
+        with open(destination, "wb") as handle:
+            for row in transcript_rows:
+                handle.write(_dumps(row))
+                handle.write(b"\n")
+
+        self._upsert_summary(summary)
+
+    def _upsert_summary(self, summary: dict[str, object]) -> None:
+        session_id = str(summary.get("conversation_id") or "")
+        if not session_id:
+            return
+        self._summaries_db.parent.mkdir(parents=True, exist_ok=True)
+        connection = _sqlite3.connect(str(self._summaries_db))
+        try:
+            connection.executescript(_ANTIGRAVITY_SUMMARY_SCHEMA)
+            connection.execute(
+                "INSERT OR REPLACE INTO conversation_summaries "
+                "(conversation_id, title, preview, step_count, last_modified_time, "
+                "workspace_uris, status, source, project_id, agent_name, "
+                "parent_conversation_id, nesting_depth, battle_id, winning_conversation_id, "
+                "not_fully_idle, killed, last_user_input_time, last_user_input_step_index, "
+                "app_data_dir, raw_summary, group_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    session_id,
+                    str(summary.get("title") or ""),
+                    str(summary.get("preview") or summary.get("title") or ""),
+                    int(summary.get("step_count") or 0),
+                    str(summary.get("last_modified_time") or ""),
+                    str(summary.get("workspace_uris") or "[]"),
+                    str(summary.get("status") or "CASCADE_RUN_STATUS_IDLE"),
+                    str(summary.get("source") or ""),
+                    str(summary.get("project_id") or ""),
+                    str(summary.get("agent_name") or ""),
+                    str(summary.get("parent_conversation_id") or ""),
+                    int(summary.get("nesting_depth") or 0),
+                    str(summary.get("battle_id") or ""),
+                    str(summary.get("winning_conversation_id") or ""),
+                    bool(summary.get("not_fully_idle") or False),
+                    bool(summary.get("killed") or False),
+                    str(summary.get("last_user_input_time") or summary.get("last_modified_time") or ""),
+                    int(summary.get("last_user_input_step_index") or -1),
+                    str(summary.get("app_data_dir") or ""),
+                    summary.get("raw_summary"),
+                    str(summary.get("group_id") or ""),
+                ),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _summaries_from_db(self, db_path: Path) -> list[SessionSummary]:
+        from session_sdk.paths import decode_antigravity_workspace_uris
+
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            connection = _sqlite3.connect(uri, uri=True)
+        except (_sqlite3.OperationalError, OSError) as exc:
+            print(f"warning: cannot open Antigravity summaries db {db_path}: {exc}", file=sys.stderr)
+            return []
+        try:
+            connection.row_factory = _sqlite3.Row
+            try:
+                rows = connection.execute(
+                    "SELECT conversation_id, title, workspace_uris, step_count, "
+                    "last_modified_time FROM conversation_summaries "
+                    "ORDER BY last_modified_time DESC"
+                ).fetchall()
+            except _sqlite3.OperationalError:
+                return []
+        finally:
+            connection.close()
+        results: list[SessionSummary] = []
+        for row in rows:
+            session_id = str(row["conversation_id"] or "")
+            if not session_id:
+                continue
+            cwd = decode_antigravity_workspace_uris(str(row["workspace_uris"] or ""))
+            timestamp = str(row["last_modified_time"] or "")
+            count = int(row["step_count"] or 0)
+            results.append(
+                SessionSummary(
+                    provider=self.provider_name,
+                    session_id=session_id,
+                    cwd=cwd,
+                    timestamp=timestamp,
+                    path=self._transcript_path(session_id),
+                    message_count=count,
+                )
+            )
+        return results
+
+    def _load_file(self, path: Path) -> NativeSession:
+        from session_sdk.paths import decode_antigravity_workspace_uris
+
+        session_id = path.parent.parent.parent.name  # brain/<id>/.system_generated/logs/transcript.jsonl
+        records = JsonlFile(path).read()
+        meta = self._summary_for(session_id) if self._summaries_db.is_file() else None
+        if meta is not None:
+            cwd = decode_antigravity_workspace_uris(str(meta.get("workspace_uris") or ""))
+            timestamp = str(meta.get("last_modified_time") or "")
+        else:
+            cwd = ""
+            timestamp = ""
+            # Fall back to the first record's created_at as timestamp.
+            for record in records:
+                if isinstance(record, dict) and record.get("created_at"):
+                    timestamp = str(record["created_at"])
+                    break
+        return NativeSession(self.provider_name, session_id, cwd, timestamp, path, records)
+
+    def _summary_for(self, session_id: str) -> dict[str, object] | None:
+        try:
+            uri = self._summaries_db.resolve().as_uri() + "?mode=ro"
+            connection = _sqlite3.connect(uri, uri=True)
+        except (_sqlite3.OperationalError, OSError):
+            return None
+        try:
+            connection.row_factory = _sqlite3.Row
+            row = connection.execute(
+                "SELECT conversation_id, title, workspace_uris, step_count, "
+                "last_modified_time, agent_name, source FROM conversation_summaries "
+                "WHERE conversation_id=?",
+                (session_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        if row is None:
+            return None
+        return {key: row[key] for key in row.keys()}
+
+
+_ANTIGRAVITY_SUMMARY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversation_summaries (
+    conversation_id text PRIMARY KEY,
+    title text NOT NULL DEFAULT '',
+    preview text NOT NULL DEFAULT '',
+    step_count integer NOT NULL DEFAULT 0,
+    last_modified_time datetime NOT NULL,
+    workspace_uris text NOT NULL,
+    status text NOT NULL DEFAULT '',
+    source text NOT NULL DEFAULT '',
+    project_id text NOT NULL DEFAULT '',
+    agent_name text NOT NULL DEFAULT '',
+    parent_conversation_id text NOT NULL DEFAULT '',
+    nesting_depth integer NOT NULL DEFAULT 0,
+    battle_id text NOT NULL DEFAULT '',
+    winning_conversation_id text NOT NULL DEFAULT '',
+    not_fully_idle numeric NOT NULL DEFAULT 0,
+    killed numeric NOT NULL DEFAULT 0,
+    last_user_input_time datetime NOT NULL,
+    last_user_input_step_index integer NOT NULL DEFAULT -1,
+    app_data_dir text NOT NULL DEFAULT '',
+    raw_summary blob,
+    group_id text NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_summaries_last_modified_time
+    ON conversation_summaries(last_modified_time);
+"""
+
+
 class PiDcpStore:
     def __init__(self, pi_dcp_home: Path) -> None:
         self._pi_dcp_home = pi_dcp_home

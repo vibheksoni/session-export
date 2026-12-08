@@ -43,6 +43,7 @@ from session_sdk.windsurf_pb import (
 )
 from session_sdk.stores import (
     T3_PROVIDER_DRIVERS,
+    AntigravityStore,
     ClaudeStore,
     CodexStore,
     DevinStore,
@@ -1266,6 +1267,72 @@ class MessageExtractor:
                 messages.append(TextMessage("user", text, timestamp, is_contextual=contextual))
         return messages
 
+    @_shaped
+    def from_antigravity(self, session: NativeSession) -> list[TextMessage]:
+        """Extract text history from a Google Antigravity transcript.
+
+        Antigravity writes one JSONL row per step. Useful text sits in two row types:
+
+        - ``type=USER_INPUT`` (``source=USER_EXPLICIT``): the human turn. The
+          ``content`` is already plain text, usually wrapped in a ``<USER_REQUEST>``
+          tag for the planner.
+        - ``type=PLANNER_RESPONSE`` (``source=MODEL``): an assistant reply with
+          ``content`` (text) and ``thinking`` (reasoning). ``status=ERROR`` rows are
+          skipped because they are empty retry stubs.
+
+        Other ``type`` values (``GENERIC``, ``ERROR_MESSAGE``, ``CHECKPOINT``) are
+        tool activity or control markers and are skipped under the text-history
+        contract, except for ``CHECKPOINT`` rows that begin with ``# Resuming from a
+        compaction`` which are emitted as compaction summary messages.
+        """
+        messages: list[TextMessage] = []
+        model = ""
+        for record in session.records:
+            if not isinstance(record, dict):
+                continue
+            rtype = str(record.get("type") or "")
+            status = str(record.get("status") or "")
+            created = str(record.get("created_at") or session.timestamp)
+            content = str(record.get("content") or "")
+            if rtype == "USER_INPUT":
+                if not content:
+                    continue
+                stripped = _antigravity_unwrap_user_request(content)
+                messages.append(TextMessage(
+                    "user",
+                    stripped,
+                    created,
+                    is_contextual=self._is_contextual(stripped),
+                ))
+            elif rtype == "PLANNER_RESPONSE":
+                if status == "ERROR":
+                    continue
+                if not content and not record.get("thinking"):
+                    continue
+                m = str(record.get("model") or "") or model
+                if m:
+                    model = m
+                thinking = str(record.get("thinking") or "") or None
+                messages.append(TextMessage(
+                    "assistant",
+                    content,
+                    created,
+                    model=m or None,
+                    provider="google",
+                    api="gemini",
+                    thinking=thinking,
+                ))
+            elif rtype == "CHECKPOINT" and status == "DONE":
+                # A compaction checkpoint - its content starts with "# Resuming from a compaction".
+                if content.lstrip().startswith("# Resuming from a compaction"):
+                    messages.append(TextMessage(
+                        "system",
+                        content,
+                        created,
+                        is_compaction=True,
+                    ))
+        return messages
+
     def from_session(self, session: NativeSession) -> list[TextMessage]:
         """Extract text history from a session of any provider, dispatching on its provider."""
         extractors: dict[str, Callable[[NativeSession], list[TextMessage]]] = {
@@ -1280,6 +1347,7 @@ class MessageExtractor:
             "windsurf": self.from_windsurf,
             "grok": self.from_grok,
             "freebuff": self.from_freebuff,
+            "antigravity": self.from_antigravity,
             "t3": self.from_t3,
         }
         extractor = extractors.get(session.provider)
@@ -2420,6 +2488,120 @@ class FreebuffRecordBuilder:
                 "ts": ts_ms,
             })
         return records
+
+
+def _antigravity_unwrap_user_request(content: str) -> str:
+    """Strip Antigravity's ``<USER_REQUEST>`` wrapper if present.
+
+    Antigravity sends planner prompts wrapped in ``<USER_REQUEST>...</USER_REQUEST>``
+    followed by optional ``<USER_SETTINGS_CHANGE>``, ``<ADDITIONAL_METADATA>``, and
+    other sibling blocks. The wrapper is noise for the exported text history. Content
+    without the wrapper is returned unchanged.
+    """
+    import re
+    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+    if match:
+        return match.group(1)
+    # Open tag but no close tag: strip just the opening tag and any ADDITIONAL_METADATA/
+    # USER_SETTINGS_CHANGE blocks that follow.
+    stripped = re.sub(r"^<USER_REQUEST>\s*", "", content)
+    stripped = re.sub(r"\n<(?:USER_SETTINGS_CHANGE|ADDITIONAL_METADATA|TOOL_ACKNOWLEDGEMENT)>.*?</(?:USER_SETTINGS_CHANGE|ADDITIONAL_METADATA|TOOL_ACKNOWLEDGEMENT)>\s*", "", stripped, flags=re.DOTALL)
+    return stripped
+
+
+class AntigravityRecordBuilder:
+    """Build Google Antigravity transcript rows from a TextMessage stream.
+
+    Emits a leading ``{"_summary": {...}}`` metadata record (consumed by
+    ``AntigravityStore.write`` to populate ``conversation_summaries.db``) followed by
+    one JSONL row per message in the shape Antigravity writes to
+    ``brain/<id>/.system_generated/logs/transcript.jsonl``:
+    ``{"step_index", "source", "type", "status", "created_at", "content", ...}``.
+
+    The authoritative per-session ``conversations/<id>.db`` protobuf blob is NOT
+    produced: without Gemini-internal ``.proto`` definitions we cannot safely
+    synthesize ``step_payload``. Antigravity will list the imported session but may
+    not resume it in the UI; resume support is a future task.
+    """
+
+    def __init__(self, model: str = "gemini-4-neon-xhigh") -> None:
+        self._default_model = model
+
+    def build(
+        self,
+        session_id: str,
+        cwd: str,
+        timestamp: str,
+        messages: list[TextMessage],
+        title: str = "",
+    ) -> list[JsonObject]:
+        from session_sdk.paths import encode_antigravity_workspace_uri
+
+        kept = [m for m in messages if not m.is_contextual]
+        records: list[JsonObject] = []
+        step_index = 0
+        last_user_step = -1
+        last_timestamp = timestamp or ""
+        for message in kept:
+            created = message.timestamp or timestamp or ""
+            last_timestamp = created or last_timestamp
+            if message.role == "user" and not message.is_compaction:
+                records.append({
+                    "step_index": step_index,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": created,
+                    "content": f"<USER_REQUEST>\n{message.text}\n</USER_REQUEST>",
+                })
+                last_user_step = step_index
+                step_index += 1
+            elif message.role == "assistant":
+                row: JsonObject = {
+                    "step_index": step_index,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": created,
+                    "model": message.model or self._default_model,
+                    "content": message.text,
+                }
+                if message.thinking:
+                    row["thinking"] = message.thinking
+                records.append(row)
+                step_index += 1
+            elif message.is_compaction:
+                records.append({
+                    "step_index": step_index,
+                    "source": "SYSTEM",
+                    "type": "CHECKPOINT",
+                    "status": "DONE",
+                    "created_at": created,
+                    "content": message.text if message.text.lstrip().startswith("#") else f"# Resuming from a compaction\n\n{message.text}",
+                })
+                step_index += 1
+
+        # Derive a preview from the first user message (first non-empty line, 80 chars).
+        preview = ""
+        for message in kept:
+            if message.role == "user" and not message.is_compaction and message.text.strip():
+                first_line = message.text.strip().splitlines()[0]
+                preview = first_line[:80]
+                break
+
+        summary: dict[str, object] = {
+            "conversation_id": session_id,
+            "title": title or preview or "Imported session",
+            "preview": preview,
+            "step_count": step_index,
+            "last_modified_time": last_timestamp,
+            "last_user_input_time": last_timestamp,
+            "last_user_input_step_index": last_user_step,
+            "workspace_uris": encode_antigravity_workspace_uri(cwd) if cwd else "[]",
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "app_data_dir": "",
+        }
+        return [{"_summary": summary}] + records
 
 
 class CodexToPiConverter:
@@ -5662,6 +5844,113 @@ class _ToFreebuffConverter(_SessionConverterBase):
 
     def write(self, plan: ConversionPlan, *, overwrite: bool = False) -> None:
         self._freebuff_store.write(plan.destination, plan.records, overwrite=overwrite)
+
+
+class _ToAntigravityConverter(_SessionConverterBase):
+    def __init__(self, source_store: SessionStore, antigravity_store: AntigravityStore, id_factory: SessionIdFactory) -> None:
+        super().__init__(source_store, id_factory)
+        self._antigravity_store = antigravity_store
+        self._builder = AntigravityRecordBuilder()
+
+    def _resolve_id(self, source_id: str, timestamp: str) -> str:
+        return self._id_factory.create(stable_session_uuid(source_id))
+
+    def _destination(self, resolved_id: str, timestamp: str, cwd: str) -> Path:
+        return self._antigravity_store.destination_path(resolved_id, cwd)
+
+    def _expected(self, records: list[JsonObject]) -> int:
+        # The leading _summary row is metadata, not a transcript step.
+        return sum(1 for r in records if isinstance(r, dict) and "_summary" not in r)
+
+    def _count(self, destination: Path) -> int:
+        return _count_jsonl_records(destination)
+
+    def write(self, plan: ConversionPlan, *, overwrite: bool = False) -> None:
+        self._antigravity_store.write(plan.destination, plan.records, overwrite=overwrite)
+
+
+class AntigravityToPiConverter(_ToPiConverter):
+    """Antigravity conversation to Pi session."""
+
+
+class AntigravityToCodexConverter(_ToCodexConverter):
+    """Antigravity conversation to Codex rollout."""
+
+
+class AntigravityToOpenCodeConverter(_ToOpenCodeConverter):
+    """Antigravity conversation to OpenCode export."""
+
+
+class AntigravityToClaudeConverter(_ToClaudeConverter):
+    """Antigravity conversation to Claude Code transcript."""
+
+
+class AntigravityToDevinConverter(_ToDevinConverter):
+    """Antigravity conversation to Devin transcript."""
+
+
+class AntigravityToFactoryConverter(_ToFactoryConverter):
+    """Antigravity conversation to Factory transcript."""
+
+
+class AntigravityToWindsurfConverter(_ToWindsurfConverter):
+    """Antigravity conversation to Windsurf Cascade trajectory."""
+
+
+class AntigravityToGrokConverter(_ToGrokConverter):
+    """Antigravity conversation to Grok Build session."""
+
+
+class AntigravityToFreebuffConverter(_ToFreebuffConverter):
+    """Antigravity conversation to Freebuff Desktop thread."""
+
+
+class PiToAntigravityConverter(_ToAntigravityConverter):
+    """Pi session to Antigravity conversation."""
+
+
+class CodexToAntigravityConverter(_ToAntigravityConverter):
+    """Codex rollout to Antigravity conversation."""
+
+
+class OpenCodeToAntigravityConverter(_ToAntigravityConverter):
+    """OpenCode export to Antigravity conversation."""
+
+
+class ClaudeToAntigravityConverter(_ToAntigravityConverter):
+    """Claude Code transcript to Antigravity conversation."""
+
+
+class DevinToAntigravityConverter(_ToAntigravityConverter):
+    """Devin transcript to Antigravity conversation."""
+
+
+class FactoryToAntigravityConverter(_ToAntigravityConverter):
+    """Factory transcript to Antigravity conversation."""
+
+
+class WindsurfToAntigravityConverter(_ToAntigravityConverter):
+    """Windsurf Cascade trajectory to Antigravity conversation."""
+
+
+class GrokToAntigravityConverter(_ToAntigravityConverter):
+    """Grok Build session to Antigravity conversation."""
+
+
+class FreebuffToAntigravityConverter(_ToAntigravityConverter):
+    """Freebuff Desktop thread to Antigravity conversation."""
+
+
+class T3ToAntigravityConverter(_ToAntigravityConverter):
+    """T3 Code thread to Antigravity conversation."""
+
+
+class OmpToAntigravityConverter(_ToAntigravityConverter):
+    """OMP session to Antigravity conversation."""
+
+
+class CommandCodeToAntigravityConverter(_ToAntigravityConverter):
+    """Command Code session to Antigravity conversation."""
 
 
 class T3ToPiConverter(_ToPiConverter):

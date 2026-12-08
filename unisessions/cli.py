@@ -7,6 +7,27 @@ from pathlib import Path
 from uuid import uuid4
 
 from session_sdk.converters import (
+    AntigravityToPiConverter,
+    AntigravityToCodexConverter,
+    AntigravityToOpenCodeConverter,
+    AntigravityToClaudeConverter,
+    AntigravityToDevinConverter,
+    AntigravityToFactoryConverter,
+    AntigravityToWindsurfConverter,
+    AntigravityToGrokConverter,
+    AntigravityToFreebuffConverter,
+    PiToAntigravityConverter,
+    CodexToAntigravityConverter,
+    OpenCodeToAntigravityConverter,
+    ClaudeToAntigravityConverter,
+    DevinToAntigravityConverter,
+    FactoryToAntigravityConverter,
+    WindsurfToAntigravityConverter,
+    GrokToAntigravityConverter,
+    FreebuffToAntigravityConverter,
+    T3ToAntigravityConverter,
+    OmpToAntigravityConverter,
+    CommandCodeToAntigravityConverter,
     CommandCodeToPiConverter,
     CommandCodeToCodexConverter,
     CommandCodeToOpenCodeConverter,
@@ -111,7 +132,7 @@ from session_sdk.converters import (
 )
 from session_sdk.models import ConversionPlan, SessionSummary
 from session_sdk.paths import SessionIdFactory, WindowsDefaults
-from session_sdk.stores import T3_PROVIDER_DRIVERS, T3WriteError, destination_exists, ClaudeStore, CodexStore, CommandCodeStore, DevinStore, FactoryStore, FreebuffStore, GrokStore, OmpStore, OpenCodeStore, PiDcpStore, PiStore, T3Store, WindsurfStore
+from session_sdk.stores import T3_PROVIDER_DRIVERS, T3WriteError, destination_exists, AntigravityStore, ClaudeStore, CodexStore, CommandCodeStore, DevinStore, FactoryStore, FreebuffStore, GrokStore, OmpStore, OpenCodeStore, PiDcpStore, PiStore, T3Store, WindsurfStore
 from session_sdk.options import ConversionOptions, conversion_options
 from session_sdk.traces import TRACE_FORMATS, build_trace
 from session_sdk.converters import MessageExtractor
@@ -175,6 +196,10 @@ class CliApp:
             Path(args.freebuff_home or defaults.freebuff_home),
             self._optional_path(args.freebuff_session_dir),
         )
+        antigravity = AntigravityStore(
+            Path(args.antigravity_home or defaults.antigravity_home),
+            self._optional_path(args.antigravity_session_dir),
+        )
         t3 = T3Store(Path(args.t3_home or defaults.t3_home))
         omp = OmpStore(
             Path(args.omp_agent_home or defaults.omp_agent_home),
@@ -186,13 +211,13 @@ class CliApp:
         )
 
         if args.command == "list":
-            store = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "t3": t3, "omp": omp, "commandcode": commandcode}[args.provider]
+            store = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "t3": t3, "omp": omp, "commandcode": commandcode}[args.provider]
             summaries = store.list(workers=args.workers or 1)
             self._print_summaries(summaries)
             return 0
 
         if args.command == "to-trace":
-            return self._to_trace(args, codex, pi, opencode, claude, devin, factory, windsurf, grok, freebuff, t3, omp, commandcode)
+            return self._to_trace(args, codex, pi, opencode, claude, devin, factory, windsurf, grok, freebuff, antigravity, t3, omp, commandcode)
 
         id_factory = SessionIdFactory(preserve_ids=not args.new_id)
         if args.command in ("codex-to-pi", "pi-to-codex", "codex-to-opencode",
@@ -245,14 +270,26 @@ class CliApp:
                             "freebuff-to-commandcode",
                             "commandcode-to-t3",
                             "t3-to-commandcode",
+                            "antigravity-to-pi", "pi-to-antigravity",
+                            "antigravity-to-codex", "codex-to-antigravity",
+                            "antigravity-to-opencode", "opencode-to-antigravity",
+                            "antigravity-to-claude", "claude-to-antigravity",
+                            "antigravity-to-devin", "devin-to-antigravity",
+                            "antigravity-to-factory", "factory-to-antigravity",
+                            "antigravity-to-windsurf", "windsurf-to-antigravity",
+                            "antigravity-to-grok", "grok-to-antigravity",
+                            "antigravity-to-freebuff", "freebuff-to-antigravity",
+                            "antigravity-to-t3", "t3-to-antigravity",
+                            "antigravity-to-omp", "omp-to-antigravity",
+                            "antigravity-to-commandcode", "commandcode-to-antigravity",
                             ):
-            return self._single_convert(args, codex, pi, dcp, opencode, claude, devin, factory, windsurf, grok, freebuff, t3, omp, commandcode, id_factory)
+            return self._single_convert(args, codex, pi, dcp, opencode, claude, devin, factory, windsurf, grok, freebuff, antigravity, t3, omp, commandcode, id_factory)
 
         if args.command == "codex-to-pi-all":
-            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=["pi"])
+            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=["pi"])
 
         if args.command == "export-all":
-            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=args.targets)
+            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=args.targets)
 
         raise ValueError(f"Unsupported command: {args.command}")
 
@@ -278,6 +315,8 @@ class CliApp:
         parser.add_argument("--grok-session-dir", default=None)
         parser.add_argument("--freebuff-home", default=None)
         parser.add_argument("--freebuff-session-dir", default=None)
+        parser.add_argument("--antigravity-home", default=None, help="Google Antigravity home (default: ANTIGRAVITY_HOME or ~/.gemini/antigravity).")
+        parser.add_argument("--antigravity-session-dir", default=None, help="Root holding brain/<id>/.system_generated/logs/ transcripts (default: <antigravity home>/brain).")
         parser.add_argument("--t3-home", default=None, help="T3 Code home (default: T3CODE_HOME or ~/.t3). Threads are read from <home>/userdata, read-only.")
         parser.add_argument("--omp-agent-home", default=None, help="OMP agent directory holding sessions/ (default: resolved like omp, usually ~/.omp/agent).")
         parser.add_argument("--omp-session-dir", default=None, help="OMP sessions root holding the per-project folders (default: <omp agent home>/sessions).")
@@ -286,7 +325,7 @@ class CliApp:
         subparsers = parser.add_subparsers(dest="command", required=True)
 
         list_parser = subparsers.add_parser("list")
-        list_parser.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "t3", "omp", "commandcode"))
+        list_parser.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "t3", "omp", "commandcode"))
         list_parser.add_argument("--workers", type=int, default=None, help="Number of parallel workers for listing (default: 1).")
 
         codex_to_pi = subparsers.add_parser("codex-to-pi")
@@ -675,15 +714,35 @@ class CliApp:
         t3_to_commandcode = subparsers.add_parser("t3-to-commandcode")
         CliApp._add_convert_args(t3_to_commandcode)
 
+        for cmd in (
+            "antigravity-to-pi", "pi-to-antigravity",
+            "antigravity-to-codex", "codex-to-antigravity",
+            "antigravity-to-opencode", "opencode-to-antigravity",
+            "antigravity-to-claude", "claude-to-antigravity",
+            "antigravity-to-devin", "devin-to-antigravity",
+            "antigravity-to-factory", "factory-to-antigravity",
+            "antigravity-to-windsurf", "windsurf-to-antigravity",
+            "antigravity-to-grok", "grok-to-antigravity",
+            "antigravity-to-freebuff", "freebuff-to-antigravity",
+            "antigravity-to-omp", "omp-to-antigravity",
+            "antigravity-to-commandcode", "commandcode-to-antigravity",
+            "t3-to-antigravity",
+        ):
+            sub = subparsers.add_parser(cmd)
+            CliApp._add_convert_args(sub)
+        antigravity_to_t3 = subparsers.add_parser("antigravity-to-t3")
+        CliApp._add_convert_args(antigravity_to_t3)
+        CliApp._add_t3_target_args(antigravity_to_t3)
+
         codex_to_pi_all = subparsers.add_parser("codex-to-pi-all")
         CliApp._add_bulk_args(codex_to_pi_all)
 
         export_all = subparsers.add_parser("export-all")
         CliApp._add_bulk_args(export_all)
-        export_all.add_argument("--targets", nargs="+", default=["pi"], choices=("pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "omp", "commandcode"))
+        export_all.add_argument("--targets", nargs="+", default=["pi"], choices=("pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "omp", "commandcode"))
 
         to_trace = subparsers.add_parser("to-trace")
-        to_trace.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "t3", "omp", "commandcode"))
+        to_trace.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "t3", "omp", "commandcode"))
         to_trace.add_argument("session_id")
         to_trace.add_argument("--no-thinking", action="store_true", help="Leave reasoning out of the output (default: carried over).")
         to_trace.add_argument("--no-tool-calls", action="store_true", help="Leave tool calls and their outputs out of the output (default: carried over).")
@@ -725,6 +784,7 @@ class CliApp:
             "windsurf": CodexToWindsurfConverter,
             "grok": CodexToGrokConverter,
             "freebuff": CodexToFreebuffConverter,
+            "antigravity": CodexToAntigravityConverter,
             "omp": ToOmpConverter,
             "commandcode": ToCommandCodeConverter,
         }
@@ -822,6 +882,7 @@ class CliApp:
         windsurf: WindsurfStore,
         grok: GrokStore,
         freebuff: FreebuffStore,
+        antigravity: AntigravityStore,
         t3: T3Store,
         omp: OmpStore,
         commandcode: CommandCodeStore,
@@ -960,6 +1021,30 @@ class CliApp:
             "omp-to-commandcode": lambda: ToCommandCodeConverter(omp, commandcode, id_factory),
             "commandcode-to-t3": lambda: ToT3Converter(commandcode, t3, id_factory, args.t3_provider),
             "t3-to-commandcode": lambda: ToCommandCodeConverter(t3, commandcode, id_factory),
+            "antigravity-to-pi": lambda: AntigravityToPiConverter(antigravity, pi, dcp, id_factory),
+            "pi-to-antigravity": lambda: PiToAntigravityConverter(pi, antigravity, id_factory),
+            "antigravity-to-codex": lambda: AntigravityToCodexConverter(antigravity, codex, id_factory),
+            "codex-to-antigravity": lambda: CodexToAntigravityConverter(codex, antigravity, id_factory),
+            "antigravity-to-opencode": lambda: AntigravityToOpenCodeConverter(antigravity, opencode, id_factory),
+            "opencode-to-antigravity": lambda: OpenCodeToAntigravityConverter(opencode, antigravity, id_factory),
+            "antigravity-to-claude": lambda: AntigravityToClaudeConverter(antigravity, claude, id_factory),
+            "claude-to-antigravity": lambda: ClaudeToAntigravityConverter(claude, antigravity, id_factory),
+            "antigravity-to-devin": lambda: AntigravityToDevinConverter(antigravity, devin, id_factory),
+            "devin-to-antigravity": lambda: DevinToAntigravityConverter(devin, antigravity, id_factory),
+            "antigravity-to-factory": lambda: AntigravityToFactoryConverter(antigravity, factory, id_factory),
+            "factory-to-antigravity": lambda: FactoryToAntigravityConverter(factory, antigravity, id_factory),
+            "antigravity-to-windsurf": lambda: AntigravityToWindsurfConverter(antigravity, windsurf, id_factory),
+            "windsurf-to-antigravity": lambda: WindsurfToAntigravityConverter(windsurf, antigravity, id_factory),
+            "antigravity-to-grok": lambda: AntigravityToGrokConverter(antigravity, grok, id_factory),
+            "grok-to-antigravity": lambda: GrokToAntigravityConverter(grok, antigravity, id_factory),
+            "antigravity-to-freebuff": lambda: AntigravityToFreebuffConverter(antigravity, freebuff, id_factory),
+            "freebuff-to-antigravity": lambda: FreebuffToAntigravityConverter(freebuff, antigravity, id_factory),
+            "antigravity-to-t3": lambda: ToT3Converter(antigravity, t3, id_factory, args.t3_provider),
+            "t3-to-antigravity": lambda: T3ToAntigravityConverter(t3, antigravity, id_factory),
+            "antigravity-to-omp": lambda: ToOmpConverter(antigravity, omp, id_factory),
+            "omp-to-antigravity": lambda: OmpToAntigravityConverter(omp, antigravity, id_factory),
+            "antigravity-to-commandcode": lambda: ToCommandCodeConverter(antigravity, commandcode, id_factory),
+            "commandcode-to-antigravity": lambda: CommandCodeToAntigravityConverter(commandcode, antigravity, id_factory),
         }
         converter = converters[args.command]()
         sid = args.session_id
@@ -1010,11 +1095,12 @@ class CliApp:
         windsurf: WindsurfStore,
         grok: GrokStore,
         freebuff: FreebuffStore,
+        antigravity: AntigravityStore,
         t3: T3Store,
         omp: OmpStore,
         commandcode: CommandCodeStore,
     ) -> int:
-        stores = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "t3": t3, "omp": omp, "commandcode": commandcode}
+        stores = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "t3": t3, "omp": omp, "commandcode": commandcode}
         store = stores[args.provider]
         session = store.load(args.session_id)
         extractor = MessageExtractor()
@@ -1028,6 +1114,7 @@ class CliApp:
             "windsurf": extractor.from_windsurf,
             "grok": extractor.from_grok,
             "freebuff": extractor.from_freebuff,
+            "antigravity": extractor.from_antigravity,
             "t3": extractor.from_t3,
             "omp": extractor.from_omp,
             "commandcode": extractor.from_commandcode,

@@ -133,6 +133,19 @@ class WindowsDefaults:
         return self._home / ".commandcode"
 
     @property
+    def antigravity_home(self) -> Path:
+        """Google Antigravity's data directory, ``~/.gemini/antigravity``.
+
+        Sessions live under ``conversations/<uuid>.db`` (authoritative SQLite with protobuf
+        step payloads) with mirrored JSONL transcripts under
+        ``brain/<uuid>/.system_generated/logs/transcript.jsonl``. A global index sits in
+        ``conversation_summaries.db``. The ``ANTIGRAVITY_HOME`` env var overrides."""
+        env = os.environ.get("ANTIGRAVITY_HOME")
+        if env:
+            return Path(env)
+        return self._home / ".gemini" / "antigravity"
+
+    @property
     def omp_agent_home(self) -> Path:
         """The directory holding OMP's ``sessions/`` folder, resolved the way omp resolves it.
 
@@ -389,6 +402,66 @@ def encode_grok_cwd_dirname(cwd: str) -> str:
     slug = slug[:40] or "workspace"
     digest = hashlib.blake2b(cwd.encode("utf-8"), digest_size=8).hexdigest()
     return f"{slug}-{digest}"
+
+
+def decode_antigravity_workspace_uri(uri: str) -> str:
+    """Convert an Antigravity workspace URI (``file:///d%3A/path``) back to a filesystem cwd.
+
+    Antigravity stores workspace_uris as a JSON array of URL-encoded ``file://`` URIs. On
+    Windows the drive letter is percent-encoded (``%3A``) and the leading slash is a URI
+    convention, not part of the path. This function returns the first URI in the list,
+    decoded, with the leading slash stripped on Windows-style paths.
+    """
+    from urllib.parse import urlparse, unquote
+
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return uri
+    path = unquote(parsed.path)
+    # Windows: /d:/StealthX -> d:/StealthX; keep the forward slashes as they are (Path
+    # normalizes them). Leaving the slash in on Linux/mac is correct.
+    if len(path) >= 3 and path[0] == "/" and path[2] == ":":
+        path = path[1:]
+    return path
+
+
+def decode_antigravity_workspace_uris(workspace_uris_json: str) -> str:
+    """Return the first cwd from a JSON-encoded workspace_uris array, or empty string."""
+    if not workspace_uris_json:
+        return ""
+    try:
+        import json as _json
+        parsed = _json.loads(workspace_uris_json)
+    except (ValueError, TypeError):
+        return ""
+    if isinstance(parsed, list) and parsed:
+        first = parsed[0]
+        if isinstance(first, str):
+            return decode_antigravity_workspace_uri(first)
+    return ""
+
+
+def encode_antigravity_workspace_uri(cwd: str) -> str:
+    """Convert a filesystem cwd to a workspace_uris JSON array with one ``file://`` URI."""
+    from urllib.parse import quote
+
+    if not cwd:
+        return "[]"
+    # Normalize separators to forward-slash for URI building.
+    normalized = cwd.replace("\\", "/")
+    # Windows drive letter: d:/StealthX -> /d%3A/StealthX
+    if len(normalized) >= 2 and normalized[1] == ":":
+        drive = quote(normalized[:2], safe="")
+        rest = normalized[2:]
+        if not rest.startswith("/"):
+            rest = "/" + rest
+        encoded_path = "/" + drive + quote(rest, safe="/")
+    else:
+        if not normalized.startswith("/"):
+            normalized = "/" + normalized
+        encoded_path = quote(normalized, safe="/")
+    import json as _json
+    return _json.dumps([f"file://{encoded_path}"])
 
 
 def decode_grok_cwd_dirname(name: str, group_dir: Path | None = None) -> str:
