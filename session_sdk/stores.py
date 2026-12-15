@@ -2462,6 +2462,24 @@ class PiDcpStore:
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _json_object_file_ok(path: Path) -> bool:
+    """Whether a file parses as a JSON object (an OpenCode export payload)."""
+    try:
+        return isinstance(_json_loads(path.read_bytes()), dict)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _location_directory(info: JsonObject) -> str:
+    """The cwd from the v2.5+ export shape, where it moved under ``info.location``."""
+    location = info.get("location")
+    if isinstance(location, dict):
+        directory = location.get("directory")
+        if isinstance(directory, str):
+            return directory
+    return ""
+
+
 class OpenCodeStore(SessionStore):
     provider_name = "opencode"
 
@@ -2488,7 +2506,56 @@ class OpenCodeStore(SessionStore):
         path = self._find_path(session_id)
         if path is not None:
             return self._load_file(path)
+        # Newer OpenCode versions keep sessions in SQLite only. When no JSON export has
+        # been made yet, ask the official CLI for the export shape this store parses.
+        path = self._export_via_cli(session_id)
+        if path is not None:
+            return self._load_file(path)
         raise FileNotFoundError(f"OpenCode session export not found: {session_id}")
+
+    def _export_via_cli(self, session_id: str) -> Path | None:
+        """Run ``opencode session export <id>`` and cache the JSON in the session dir.
+
+        Returns None when the command is unavailable or does not know the session
+        (older builds, or an id that does not exist). The output is written atomically,
+        so a failed export never leaves a partial file behind.
+        """
+        if getattr(self, "_cli_export_failed", False):
+            return None
+        target = self._active_session_root() / f"{session_id}.json"
+        if target.exists():
+            return target
+        import shutil
+        import subprocess
+        import tempfile
+
+        opencode = shutil.which("opencode")
+        if opencode is None:
+            self._cli_export_failed = True
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, staging_name = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+        staging = Path(staging_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                completed = subprocess.run(
+                    [opencode, "session", "export", session_id],
+                    stdout=handle,
+                    stderr=subprocess.DEVNULL,
+                )
+            if completed.returncode != 0 or not _json_object_file_ok(staging):
+                staging.unlink(missing_ok=True)
+                self._cli_export_failed = True
+                return None
+            os.replace(staging, target)
+            # Invalidate caches so the new file is picked up immediately.
+            self._path_cache = None
+            self._id_index = None
+            return target
+        except (OSError, ValueError):
+            staging.unlink(missing_ok=True)
+            self._cli_export_failed = True
+            return None
 
     def load_path(self, path: Path) -> NativeSession:
         return self._load_file(path)
@@ -2540,7 +2607,7 @@ class OpenCodeStore(SessionStore):
             raise ValueError(f"{path} is not a JSON object")
         info = as_object(export.get("info")) or {}
         session_id = string_value(info, "id") or path.stem
-        cwd = string_value(info, "directory") or ""
+        cwd = string_value(info, "directory") or _location_directory(info)
         time = as_object(info.get("time")) or {}
         created = time.get("created")
         timestamp = epoch_ms_to_iso(created) if isinstance(created, int) else ""
@@ -2561,7 +2628,7 @@ class OpenCodeStore(SessionStore):
                 return None
             info = as_object(export.get("info")) or {}
             session_id = string_value(info, "id") or path.stem
-            cwd = string_value(info, "directory") or ""
+            cwd = string_value(info, "directory") or _location_directory(info)
             time = as_object(info.get("time")) or {}
             created = time.get("created")
             timestamp = epoch_ms_to_iso(created) if isinstance(created, int) else ""

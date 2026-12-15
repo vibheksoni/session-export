@@ -246,7 +246,7 @@ All commands accept these flags to override system default paths:
 | `--pi-session-dir` | `<pi-agent-home>/sessions` | Root containing Pi session JSONL files. |
 | `--pi-dcp-home` | `<home>/.pi-dcp` | Pi DCP home root. |
 | `--opencode-data-home` | `%APPDATA%/opencode` | OpenCode data home. |
-| `--opencode-session-dir` | `<opencode-data-home>/session-export` | Root containing OpenCode export JSON files. |
+| `--opencode-session-dir` | `<opencode-data-home>/session-export` | Root containing OpenCode export JSON files. When a session has no export file yet, `opencode session export` is run and cached here. |
 | `--claude-home` | `<home>/.claude` | Claude Code home root. |
 | `--claude-session-dir` | `<claude-home>/projects` | Root containing Claude Code session JSONL files. |
 | `--devin-home` | `%APPDATA%/devin` | Devin home root. |
