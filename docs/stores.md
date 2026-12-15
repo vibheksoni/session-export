@@ -115,7 +115,9 @@ OpenCode uses the official `opencode export` / `opencode import` JSON shape, not
 <opencode-data-home>/session-export/<session-id>.json
 ```
 
-Where `<opencode-data-home>` is `%APPDATA%/opencode` on Windows, `$XDG_DATA_HOME/opencode` on Linux, or `OPENCODE_GLOBAL_DATA_DIR` if set.
+Where `<opencode-data-home>` is `OPENCODE_GLOBAL_DATA_DIR` if set, `~/.local/share/opencode` on Windows (the layout OpenCode itself uses) with a fallback to `%APPDATA%/opencode` when that folder does not exist, `$XDG_DATA_HOME/opencode` on Linux, or `~/.local/share/opencode`.
+
+If no export JSON exists for a session (OpenCode keeps its data in SQLite), `load` runs the official `opencode session export <session-id>` command and caches the result in the session dir.
 
 ## ClaudeStore
 

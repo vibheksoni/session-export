@@ -621,7 +621,7 @@ never the reverse.
 | Codex archived | `~/.codex/archived_sessions` |
 | Pi sessions | `~/.pi/agent/sessions` |
 | Pi DCP sidecars | `~/.pi-dcp/sessions` |
-| OpenCode data | `%APPDATA%\opencode` or `OPENCODE_GLOBAL_DATA_DIR` |
+| OpenCode data | `~/.local/share/opencode` on Windows (falls back to `%APPDATA%\opencode`), or `OPENCODE_GLOBAL_DATA_DIR` |
 | Claude Code | `~/.claude` or `CLAUDE_CONFIG_DIR` |
 | Devin | `%APPDATA%/devin` or `DEVIN_CONFIG_DIR` |
 | Factory | `~/.factory` or `FACTORY_CONFIG_DIR` |

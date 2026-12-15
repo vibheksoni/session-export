@@ -22,7 +22,7 @@ defaults = WindowsDefaults(home=Path("/custom/home"))
 | `pi_home` | `<home>/.pi` | -- |
 | `pi_agent_home` | `<home>/.pi/agent` | -- |
 | `pi_dcp_home` | `<home>/.pi-dcp` | -- |
-| `opencode_data_home` | Windows: `%APPDATA%/opencode`, Linux: `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` | `OPENCODE_GLOBAL_DATA_DIR` |
+| `opencode_data_home` | Windows: `~/.local/share/opencode` (falls back to `%APPDATA%/opencode` when missing), Linux: `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` | `OPENCODE_GLOBAL_DATA_DIR` |
 | `claude_home` | `<home>/.claude` | `CLAUDE_CONFIG_DIR` |
 | `devin_home` | Windows: `%APPDATA%/devin`, Linux: `~/.config/devin` | `DEVIN_CONFIG_DIR` |
 | `windsurf_home` | `<home>/.codeium/windsurf` | `WINDSURF_CONFIG_DIR` |
@@ -36,7 +36,7 @@ defaults = WindowsDefaults(home=Path("/custom/home"))
 ### Platform Behavior
 
 `opencode_data_home` branches on `sys.platform`:
-- **Windows**: `%APPDATA%/opencode` (or `<home>/AppData/Roaming/opencode` as fallback).
+- **Windows**: `~/.local/share/opencode` when that folder exists (the layout OpenCode itself uses), otherwise `%APPDATA%/opencode` (or `<home>/AppData/Roaming/opencode` as fallback).
 - **Linux/other**: `$XDG_DATA_HOME/opencode` (or `~/.local/share/opencode` as fallback).
 
 `claude_home` checks `CLAUDE_CONFIG_DIR` first, then falls back to `<home>/.claude`.

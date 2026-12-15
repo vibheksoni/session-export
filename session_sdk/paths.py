@@ -61,6 +61,12 @@ class WindowsDefaults:
         if env:
             return Path(env)
         if sys.platform == "win32":
+            # OpenCode (Bun-based) keeps its global data in ~/.local/share/opencode on
+            # Windows too. Only fall back to %APPDATA%/opencode when that does not exist,
+            # so both layouts resolve to the directory that actually holds the data.
+            xdg_like = self._home / ".local" / "share" / "opencode"
+            if xdg_like.exists():
+                return xdg_like
             appdata = os.environ.get("APPDATA")
             if appdata:
                 return Path(appdata) / "opencode"

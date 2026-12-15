@@ -557,6 +557,9 @@ class MessageExtractor:
                 continue
             info = as_object(message.get("info"))
             if info is None:
+                # v2.5+ flat export shape: the role sits on the message itself, content parts
+                # under ``content``, and user text in a top-level ``text`` field.
+                extracted.extend(self._from_opencode_flat_message(message, session))
                 continue
             role = string_value(info, "role")
             if role not in {"user", "assistant"}:
@@ -583,9 +586,38 @@ class MessageExtractor:
             )
         return extracted
 
+    def _from_opencode_flat_message(self, message: JsonObject, session: NativeSession) -> list[TextMessage]:
+        """One message from the v2.5+ export shape. Compaction summaries become user messages;
+        idle, synthetic, system, and model-switched records carry no transcript text."""
+        role = string_value(message, "type")
+        timestamp = self._opencode_timestamp(message) or session.timestamp
+        if role == "compaction":
+            summary = string_value(message, "summary")
+            return [TextMessage("user", summary, timestamp, is_compaction=True)] if summary else []
+        if role not in {"user", "assistant"}:
+            return []
+        parts = as_list(message.get("content")) or []
+        text = string_value(message, "text") or self._opencode_parts_text(parts)
+        tool_calls = self._opencode_tool_calls(parts)
+        if not text and not tool_calls:
+            return []
+        model = as_object(message.get("model")) or {}
+        return [
+            TextMessage(
+                role,
+                text,
+                timestamp,
+                model=string_value(model, "modelID") or string_value(model, "id"),
+                provider=string_value(model, "providerID"),
+                thinking=self._block_thinking(parts, ("reasoning",)),
+                tool_calls=tool_calls,
+            )
+        ]
+
     @staticmethod
     def _opencode_tool_calls(parts: list[object]) -> tuple[ToolCall, ...]:
-        """OpenCode ``tool`` parts: ``callID``, ``tool``, and ``state`` with input, output and status."""
+        """OpenCode ``tool`` parts: ``callID``, ``tool``, and ``state`` with input, output and status.
+        The v2.5+ export shape uses ``id``/``name`` and keeps output under ``state.content``."""
         calls: list[ToolCall] = []
         for part in parts:
             obj = as_object(part)
@@ -593,15 +625,25 @@ class MessageExtractor:
                 continue
             state = as_object(obj.get("state")) or {}
             output = state.get("output")
-            arguments = as_object(state.get("input")) or {}
-            is_error = state.get("status") == "error"
-            if is_error and output is None:
-                output = state.get("error")
+            if output is None:
+                content = state.get("content")
+                if isinstance(content, str):
+                    output = content
+                elif isinstance(content, list):
+                    output = "\n".join(
+                        text for text in (as_str(as_object(item).get("text")) if isinstance(item, dict) else as_str(item) for item in content) if text
+                    )
+            if is_error := state.get("status") == "error":
+                output = output if output is not None else state.get("error")
+            call_id = str(obj.get("callID") or obj.get("id") or "")
+            name = str(obj.get("tool") or obj.get("name") or "")
+            if not call_id and not name:
+                continue
             calls.append(
                 ToolCall(
-                    id=str(obj.get("callID") or ""),
-                    name=str(obj.get("tool") or ""),
-                    arguments=arguments,
+                    id=call_id,
+                    name=name,
+                    arguments=as_object(state.get("input")) or {},
                     output=output if isinstance(output, str) else None,
                     is_error=is_error,
                 )
