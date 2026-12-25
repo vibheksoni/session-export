@@ -113,6 +113,7 @@ python -m unisessions codex-to-pi-all --write --workers 8
 Search across all sessions via MCP:
 
 ```powershell
+pip install "unisessions[mcp]"
 python -m unisessions.mcp_server
 ```
 
