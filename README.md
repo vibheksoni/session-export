@@ -1,35 +1,17 @@
 # UniSessions
 
-UniSessions is an SDK-first AI CLI session converter for moving sessions between Codex, Claude Code, Pi, OpenCode, Devin, Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP (oh-my-pi), and Command Code, reading T3 Code threads too, with trace export for HuggingFace and fine-tuning (tool calls and reasoning included), plus an MCP chat recall server built on top.
+Move sessions between AI coding tools and keep the conversation, tool calls and reasoning where the target has a place for them. It works with Codex, Claude Code, Pi, OpenCode, Devin, Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP and Command Code, and it can read T3 Code threads.
 
-<div align="center">
-
-```
-                                                                   
- ▄▄▄  ▄▄            ▄▄▄▄▄                                         
-█▀██  ██           ██▀▀▀▀█▄                                       
-  ██  ██  ▄     ▀▀ ▀██▄  ▄▀                   ▀▀       ▄          
-  ██  ██  ████▄ ██   ▀██▄▄  ▄█▀█▄ ▄██▀█ ▄██▀█ ██ ▄███▄ ████▄ ▄██▀█
-  ██  ██  ██ ██ ██ ▄   ▀██▄ ██▄█▀ ▀███▄ ▀███▄ ██ ██ ██ ██ ██ ▀███▄
-  ▀█████▄▄██ ▀█▄██ ▀██████▀▄▀█▄▄▄█▄▄██▀█▄▄██▀▄██▄▀███▀▄██ ▀██▄▄██▀
-
+```powershell
+pip install unisessions
+python -m unisessions list codex
 ```
 
-**Convert one AI CLI session format into another across Codex, Pi, OpenCode, Claude Code, Devin, Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP, and Command Code.**
-
-I use a lot of AI coding CLIs Codex Claude Code Pi OpenCode Devin Factory Windsurf Grok and wanted to move a session from one tool into another without losing the useful conversation history
+It is a Python SDK first, with a CLI, trace export for fine-tuning and an MCP server that lets an agent search your past sessions.
 
 [![PyPI](https://img.shields.io/pypi/v/unisessions?logo=pypi&logoColor=white)](https://pypi.org/project/unisessions/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Tests-163%20passing-green)]()
-[![Providers](https://img.shields.io/badge/Providers-12%20(Codex%20%7C%20Pi%20%7C%20OpenCode%20%7C%20Claude%20%7C%20Devin%20%7C%20Factory%20%7C%20Windsurf%20%7C%20Grok%20%7C%20Freebuff%20%7C%20OMP%20%7C%20Command%20Code%20%7C%20T3)-purple)]()
-[![Conversions](https://img.shields.io/badge/Conversions-132%20directions-orange)]()
-[![Traces](https://img.shields.io/badge/Trace%20Export-3%20formats-blue)]()
-[![MCP](https://img.shields.io/badge/MCP-FastMCP-teal?logo=fastapi&logoColor=white)]()
 [![License](https://img.shields.io/badge/License-MIT-yellow)]()
-[![GitHub stars](https://img.shields.io/github/stars/vibheksoni/session-export?style=social)](https://github.com/vibheksoni/session-export/stargazers)
-
-</div>
 
 ---
 
@@ -337,8 +319,8 @@ python -m unisessions to-trace devin <session-id> --format sharegpt --write -o t
 Upload to HuggingFace Hub:
 
 ```powershell
-pip install huggingface-cli
-hf upload your-username/your-dataset trace.jsonl
+pip install -U huggingface_hub
+hf upload your-username/your-dataset trace.jsonl --repo-type dataset
 ```
 
 The Hub auto-detects the trace format and renders it in the trace viewer. See the [trace export docs](docs/traces.md) for SDK usage and format details.
@@ -350,7 +332,7 @@ Every conversion carries reasoning and tool calls (with their outputs and error 
 ```powershell
 python -m unisessions pi-to-claude <id> --write --no-tool-calls
 python -m unisessions to-trace codex <id> --format openai --no-thinking --write -o train.jsonl
-export UNISESSIONS_NO_TOOL_CALLS=1   # the default for every command in this shell
+$env:UNISESSIONS_NO_TOOL_CALLS = "1"   # the default for every command in this shell
 ```
 
 The same switches exist in the SDK:
@@ -417,7 +399,10 @@ search across all providers.
 
 ### Setup
 
+The server needs the `mcp` extra.
+
 ```powershell
+pip install "unisessions[mcp]"
 python -m unisessions.mcp_server
 ```
 
@@ -430,7 +415,7 @@ python -m unisessions.mcp_server
       "command": "unisessions-mcp",
       "args": [],
       "env": {
-        "UNISESSIONS_SEARCH_INDEX": "%LOCALAPPDATA%\\unisessions\\search.sqlite"
+        "UNISESSIONS_SEARCH_INDEX": "C:\\Users\\YOU\\AppData\\Local\\unisessions\\search.sqlite"
       }
     }
   }
@@ -644,7 +629,7 @@ approval state, sandbox state, MCP runtime, and UI-only events are not preserved
 
 ### How compaction is handled
 
-Compaction markers are preserved across all ten formats so the target tool
+Compaction markers are preserved for the formats below so the target tool
 can reconstruct context correctly:
 
 - **Pi**: `type="compaction"` entry with `summary`, `firstKeptEntryId`,
