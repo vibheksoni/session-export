@@ -18,9 +18,9 @@ Each ``CortexTrajectoryStep`` has:
 - Field 5: metadata (message with timestamp)
 - Field 19: user_input variant (field 2 = prompt text)
 - Field 20: planner_response variant (field 1 = visible text, field 3 = thinking)
-- Field 28: run_command variant (field 23 = command, field 24 = output)
+- Field 28: run_command variant (field 23 = command, field 21.1 = output, field 24 = raw terminal output)
 - Field 30: checkpoint variant (compaction summary)
-- Field 38: context/system injection (field 1 = "user_global", field 5 = content)
+- Field 38: memory variant (field 1 = memory id), not part of the conversation
 
 This module uses raw wire-format parsing (no .proto compilation needed).
 """
@@ -141,9 +141,7 @@ VARIANT_USER_INPUT = 19
 VARIANT_PLANNER_RESPONSE = 20
 VARIANT_RUN_COMMAND = 28
 VARIANT_CHECKPOINT = 30
-VARIANT_FILE_CONTEXT = 15
 VARIANT_COMMAND_RESULT = 37
-VARIANT_CONTEXT_INJECTION = 38
 # Tool steps, found by decoding real trajectories. The call and its result share one step.
 VARIANT_GREP = 13          # field 1 query, 2 glob, 3 matches, 11 search path
 VARIANT_VIEW_FILE = 14     # field 1 file uri, 4 file contents
@@ -186,7 +184,7 @@ def parse_trajectory_scope(buf: bytes) -> dict[str, str | None]:
 
 # Field numbers of the CortexTrajectoryStep ``step`` oneof, from cortex.proto. Other length-delimited
 # fields of a step (error details at 31, hooks, and so on) are not variants.
-STEP_VARIANT_FIELDS = frozenset([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 68, 70, 71, 72, 77, 83, 84, 87, 88, 94, 96, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107, 108, 112, 114, 115, 116, 117, 118, 119])
+STEP_VARIANT_FIELDS = frozenset([7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 52, 53, 54, 55, 58, 60, 62, 63, 64, 65, 66, 68, 70, 71, 72, 77, 83, 84, 87, 88, 94, 96, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107, 108, 112, 114, 115, 116, 117, 118, 119, 120])
 STEP_ERROR_FIELD = 31
 VARIANT_CODE_ACTION = 10
 VARIANT_ERROR_MESSAGE = 24

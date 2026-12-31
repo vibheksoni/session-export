@@ -7,7 +7,7 @@ from typing import Literal
 
 from fastmcp import FastMCP
 
-from session_sdk.paths import WindowsDefaults
+from session_sdk.paths import unisessions_cache_dir, WindowsDefaults
 from session_sdk.search import CwdMatch, MatchMode, Provider, SessionSearchEngine, StalePolicy
 from session_sdk.stores import AntigravityStore, ClaudeStore, CodexStore, CommandCodeStore, DevinStore, FactoryStore, FreebuffStore, GrokStore, OmpStore, OpenCodeStore, PiStore, T3Store, WindsurfStore
 
@@ -20,9 +20,7 @@ def _index_path() -> Path:
     configured = os.environ.get("UNISESSIONS_SEARCH_INDEX")
     if configured:
         return Path(configured)
-    root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-    base = Path(root) if root else Path.home() / ".cache"
-    return base / "unisessions" / "search.sqlite"
+    return unisessions_cache_dir() / "search.sqlite"
 
 
 def _engine() -> SessionSearchEngine:

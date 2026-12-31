@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,15 +18,23 @@ except ImportError:
 
 from session_sdk.commandcode_format import CommandCodeFormatError, migrate, parse_record
 from session_sdk.json_types import JsonObject, as_list, as_object, as_str, string_value
-from session_sdk.jsonl import JsonlFile, _dumps, _loads
+from session_sdk import listing_cache
+from session_sdk.jsonl import JsonlFile, _dumps, _loads, count_records, lines_between, open_jsonl, record_type
 from session_sdk.models import NativeSession, SessionSummary
-from session_sdk.paths import codex_date_parts, codex_filename_timestamp, decode_grok_cwd_dirname, encode_commandcode_cwd, encode_grok_cwd_dirname, encode_omp_cwd, encode_pi_cwd, epoch_ms_to_iso, pi_filename_timestamp, sanitize_claude_cwd
+from session_sdk.paths import WindowsDefaults, codex_date_parts, codex_filename_timestamp, decode_grok_cwd_dirname, encode_commandcode_cwd, encode_factory_cwd, encode_grok_cwd_dirname, encode_omp_cwd, encode_pi_cwd, epoch_ms_to_iso, pi_filename_timestamp, sanitize_claude_cwd
 
 import sqlite3 as _sqlite3
 
 
 def _json_loads(data: str | bytes) -> object:
     return _loads(data)
+
+
+def _open_readonly(database: Path) -> _sqlite3.Connection:
+    """Open another tool's live database without being able to change it."""
+    connection = _sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    connection.row_factory = _sqlite3.Row
+    return connection
 
 
 class SessionStore:
@@ -51,7 +61,13 @@ class SessionStore:
         hit = memo.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
-        value = reader(path)
+        saved = st.st_size >= listing_cache.MIN_BYTES
+        name = f"{type(self).__name__}.{reader.__name__}"
+        value = listing_cache.get(name, path, stamp) if saved else None
+        if value is None:
+            value = reader(path)
+            if saved and isinstance(value, SessionSummary) and value.path == path:
+                listing_cache.put(name, path, stamp, value)
         memo[key] = (stamp, value)
         return value
 
@@ -131,7 +147,11 @@ class CodexStore(SessionStore):
         paths: list[Path] = []
         for root in roots:
             if root.exists():
-                paths.extend(root.rglob("*.jsonl"))
+                plain = list(root.rglob("*.jsonl"))
+                known = set(plain)
+                paths.extend(plain)
+                # Codex compresses older sessions. While it works, both files can exist.
+                paths.extend(path for path in root.rglob("*.jsonl.zst") if path.with_suffix("") not in known)
         paths.sort()
         self._path_cache = paths
         return paths
@@ -183,7 +203,7 @@ class CodexStore(SessionStore):
 
     @staticmethod
     def _read_head_meta(path: Path) -> JsonObject:
-        with path.open("r", encoding="utf-8") as handle:
+        with open_jsonl(path) as handle:
             for line_number, line in enumerate(handle, start=1):
                 if line_number > 200:
                     break
@@ -257,26 +277,26 @@ class CodexStore(SessionStore):
             return normalized
         return records
 
-    @staticmethod
-    def _id_from_filename(path: Path) -> str:
-        stem = path.stem
-        if len(stem) >= 36:
-            candidate = stem[-36:]
-            if candidate.count("-") == 4:
-                return candidate
-        return stem
+    # rollout-<local time>-<thread id>[_<rollout id>].jsonl[.zst]. The second id is there after a revert.
+    _ROLLOUT_RE = re.compile(r"rollout-(.+?)-([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:_[0-9a-fA-F-]{36})?")
 
     @staticmethod
-    def _timestamp_from_file(path: Path) -> str:
-        stem = path.stem
-        if not stem.startswith("rollout-"):
-            return path.stat().st_mtime_ns.__str__()
-        stripped = stem[len("rollout-"):]
-        # UUID is always 36 chars; char before it is a dash (37 total)
-        if len(stripped) < 37:
-            return path.stat().st_mtime_ns.__str__()
-        date_part = stripped[:len(stripped) - 37]
-        return date_part if date_part else path.stat().st_mtime_ns.__str__()
+    def _stem(path: Path) -> str:
+        return path.name.removesuffix(".zst").removesuffix(".jsonl")
+
+    @classmethod
+    def _id_from_filename(cls, path: Path) -> str:
+        stem = cls._stem(path)
+        match = cls._ROLLOUT_RE.fullmatch(stem)
+        if match:
+            return match.group(2)
+        candidate = stem[-36:]
+        return candidate if len(stem) >= 36 and candidate.count("-") == 4 else stem
+
+    @classmethod
+    def _timestamp_from_file(cls, path: Path) -> str:
+        match = cls._ROLLOUT_RE.fullmatch(cls._stem(path))
+        return match.group(1) if match else str(path.stat().st_mtime_ns)
 
     @staticmethod
     def _message_count(records: list[JsonObject]) -> int:
@@ -335,7 +355,8 @@ class PiStore(SessionStore):
         for path in self._session_paths():
             if session_id in path.name:
                 return path
-        return None
+        # A renamed or copied file has another id in its header than in its name. Listings show the header's.
+        return next((summary.path for summary in self.list_metadata() if summary.session_id == session_id), None)
 
     def destination_path(self, session_id: str, timestamp: str, cwd: str) -> Path:
         filename = f"{pi_filename_timestamp(timestamp)}_{session_id}.jsonl"
@@ -351,7 +372,7 @@ class PiStore(SessionStore):
         if not root.exists():
             self._path_cache = []
             return []
-        paths = sorted(path for path in root.rglob("*.jsonl") if "\\tasks\\" not in str(path))
+        paths = sorted(path for path in root.rglob("*.jsonl") if "tasks" not in path.relative_to(root).parts)
         self._path_cache = paths
         return paths
 
@@ -391,15 +412,9 @@ class PiStore(SessionStore):
             metadata = self._safe_metadata(path)
             if metadata is None:
                 return None
-            message_count = 0
-            with path.open("rb") as handle:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    value = _json_loads(stripped)
-                    if isinstance(value, dict) and value.get("type") == "message":
-                        message_count += 1
+            end = path.stat().st_size
+            start, before = listing_cache.resume("PiStore._safe_summary", path, end)
+            message_count = (before.message_count if before else 0) + count_records(path, "message", start, end)
             return SessionSummary("pi", metadata.session_id, metadata.cwd, metadata.timestamp, path, message_count)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"warning: skipped unreadable Pi session {path}: {exc}", file=sys.stderr)
@@ -587,15 +602,7 @@ class OmpStore(SessionStore):
             metadata = self._safe_metadata(path)
             if metadata is None:
                 return None
-            message_count = 0
-            with path.open("rb") as handle:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    value = _json_loads(stripped)
-                    if isinstance(value, dict) and value.get("type") == "message":
-                        message_count += 1
+            message_count = count_records(path, "message")
             return SessionSummary("omp", metadata.session_id, metadata.cwd, metadata.timestamp, path, message_count)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"warning: skipped unreadable OMP session {path}: {exc}", file=sys.stderr)
@@ -754,7 +761,8 @@ class CommandCodeStore(SessionStore):
         return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def _load_file(self, path: Path) -> NativeSession:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Not splitlines(): a JSON string may hold U+2028 and other characters it splits on.
+        lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
         session_id = path.stem
         cwd = self._folder_cwd(path.parent)
         fallback = self._fallback_timestamp(path)
@@ -887,33 +895,37 @@ class ClaudeStore(SessionStore):
                 break
         return NativeSession("claude", session_id, cwd, timestamp, path, records)
 
+    @staticmethod
+    def _line_object(line: bytes) -> JsonObject:
+        try:
+            return as_object(_json_loads(line)) or {}
+        except ValueError:
+            return {}
+
     def _safe_summary(self, path: Path) -> SessionSummary | None:
         try:
-            session_id = path.stem
-            cwd = ""
-            timestamp = ""
-            message_count = 0
-            with path.open("rb") as handle:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    value = _json_loads(stripped)
-                    if not isinstance(value, dict):
-                        continue
-                    rtype = value.get("type")
-                    if rtype in ("user", "assistant"):
-                        if not cwd:
-                            cwd = value.get("cwd", "")
-                        if not timestamp:
-                            timestamp = value.get("timestamp", "")
-                        session_id = value.get("sessionId", session_id)
-                        message_count += 1
-                    elif rtype == "system":
-                        if not cwd:
-                            cwd = value.get("cwd", "")
-                        if not timestamp:
-                            timestamp = value.get("timestamp", "")
+            end = path.stat().st_size
+            start, before = listing_cache.resume("ClaudeStore._safe_summary", path, end)
+            session_id = before.session_id if before else path.stem
+            cwd = before.cwd if before else ""
+            timestamp = before.timestamp if before else ""
+            message_count = before.message_count if before else 0
+            last = b""
+            for line in lines_between(path, start, end):
+                if line.isspace():
+                    continue
+                rtype = record_type(line)
+                if rtype not in ("user", "assistant", "system"):
+                    continue
+                if rtype != "system":
+                    message_count += 1
+                    last = line
+                if not cwd or not timestamp:
+                    value = self._line_object(line)
+                    cwd = cwd or string_value(value, "cwd") or ""
+                    timestamp = timestamp or string_value(value, "timestamp") or ""
+            if last:
+                session_id = string_value(self._line_object(last), "sessionId") or session_id
             return SessionSummary("claude", session_id, cwd, timestamp, path, message_count)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"warning: skipped unreadable Claude session {path}: {exc}", file=sys.stderr)
@@ -921,6 +933,15 @@ class ClaudeStore(SessionStore):
 
 
 class DevinStore(SessionStore):
+    """Devin CLI and Devin Desktop sessions, which share ``cli/sessions.db``.
+
+    ``message_nodes`` holds a forest of messages per session. ``sessions.main_chain_id`` is the leaf
+    of the branch Devin resumes. After a compaction the branch restarts from a summary node, whose
+    ``summarized_from`` metadata names the last message it replaced. Older versions wrote ATIF JSON
+    files to ``cli/transcripts/``; those are read when the database has no messages for a session.
+    A database session has the virtual path ``sessions.db/<session id>``.
+    """
+
     provider_name = "devin"
 
     def __init__(self, devin_home: Path, session_dir: Path | None = None) -> None:
@@ -928,42 +949,45 @@ class DevinStore(SessionStore):
         self._session_dir = session_dir
         self._path_cache: list[Path] | None = None
         self._id_index: dict[str, Path] | None = None
-        self._db_cache: dict[str, dict[str, object]] | None = None
 
     @property
     def root(self) -> Path:
         return self._devin_home
 
     def list(self, *, workers: int = 1) -> list[SessionSummary]:
-        rows = self._db_rows()
-        if rows:
-            result: list[SessionSummary] = []
-            for row in rows.values():
-                sid = str(row["id"])
-                cwd = str(row["working_directory"])
-                created = int(row["created_at"])
-                timestamp = epoch_ms_to_iso(created * 1000)
-                transcript_path = self._transcript_path(sid)
-                message_count = -1
-                if transcript_path.exists():
-                    message_count = self._count_transcript_messages(transcript_path)
-                result.append(SessionSummary("devin", sid, cwd, timestamp, transcript_path, message_count))
-            result.sort(key=lambda s: s.timestamp, reverse=True)
-            return result
-        # No DB available -- fall back to scanning transcript files directly
-        paths = self._session_paths()
-        return [s for path in paths if (s := self._cached(self._safe_summary, path)) is not None]
+        result: list[SessionSummary] = []
+        seen: set[str] = set()
+        for row in self._db_rows().values():
+            sid = str(row["id"])
+            count = int(str(row["message_count"]))
+            path = self._db_path() / sid
+            if not count:
+                path = self._transcript_path(sid)
+                count = self._count_transcript_messages(path) if path.exists() else -1
+            seen.add(sid)
+            result.append(SessionSummary("devin", sid, str(row["working_directory"]), epoch_ms_to_iso(int(str(row["created_at"])) * 1000), path, count))
+        for path in self._session_paths():
+            summary = self._cached(self._safe_summary, path)
+            if summary is not None and summary.session_id not in seen:
+                result.append(summary)
+        result.sort(key=lambda s: s.timestamp, reverse=True)
+        return result
 
     def list_metadata(self, *, workers: int = 1) -> list[SessionSummary]:
         return self.list(workers=workers)
 
     def load(self, session_id: str) -> NativeSession:
+        row = self._db_row(session_id)
+        if row is not None and row["message_count"]:
+            return self._load_db_session(session_id)
         path = self._find_path(session_id)
         if path is not None:
             return self._load_file(path)
         raise FileNotFoundError(f"Devin session not found: {session_id}")
 
     def load_path(self, path: Path) -> NativeSession:
+        if path.parent.name == self._DB_NAME:
+            return self._load_db_session(path.name)
         return self._load_file(path)
 
     def _find_path(self, session_id: str) -> Path | None:
@@ -1018,34 +1042,140 @@ class DevinStore(SessionStore):
     def _transcript_path(self, session_id: str) -> Path:
         return self._transcript_root() / f"{session_id}.json"
 
+    _DB_NAME = "sessions.db"
+
     def _db_path(self) -> Path:
-        return self._devin_home / "cli" / "sessions.db"
+        return self._devin_home / "cli" / self._DB_NAME
 
     def _db_rows(self) -> dict[str, dict[str, object]]:
-        if self._db_cache is not None:
-            return self._db_cache
+        """Session rows by id. Empty when the caller chose a transcript directory of its own."""
         db_path = self._db_path()
-        if not db_path.exists():
-            self._db_cache = {}
-            return self._db_cache
-        conn = _sqlite3.connect(str(db_path))
-        conn.row_factory = _sqlite3.Row
+        if self._session_dir is not None or not db_path.is_file():
+            return {}
+        rows: dict[str, dict[str, object]] = self._cached(self._read_db_rows, db_path)
+        return rows
+
+    @staticmethod
+    def _read_db_rows(db_path: Path) -> dict[str, dict[str, object]]:
         try:
-            cursor = conn.execute(
-                "SELECT id, working_directory, model, agent_mode, created_at, last_activity_at, title "
-                "FROM sessions ORDER BY last_activity_at DESC"
-            )
-            rows: dict[str, dict[str, object]] = {}
-            for row in cursor:
-                rows[str(row["id"])] = dict(row)
-            self._db_cache = rows
-            return rows
-        finally:
-            conn.close()
+            with closing(_open_readonly(db_path)) as connection:
+                rows = {
+                    str(row["id"]): {**dict(row), "message_count": 0}
+                    for row in connection.execute(
+                        "SELECT id, working_directory, model, created_at, last_activity_at, title FROM sessions ORDER BY last_activity_at DESC"
+                    )
+                }
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_nodes'").fetchone():
+                    # Devin copies messages between branches under the same message_id.
+                    for sid, count in connection.execute(
+                        "SELECT session_id, COUNT(DISTINCT json_extract(chat_message, '$.message_id')) FROM message_nodes "
+                        "WHERE json_extract(chat_message, '$.role') IN ('user', 'assistant') GROUP BY session_id"
+                    ):
+                        if str(sid) in rows:
+                            rows[str(sid)]["message_count"] = int(count)
+                return rows
+        except _sqlite3.Error as exc:
+            print(f"warning: skipped unreadable Devin database {db_path}: {exc}", file=sys.stderr)
+            return {}
+
+    def _load_db_session(self, session_id: str) -> NativeSession:
+        with closing(_open_readonly(self._db_path())) as connection:
+            session = connection.execute(
+                "SELECT working_directory, model, created_at, main_chain_id, title FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if session is None:
+                raise FileNotFoundError(f"Devin session not found: {session_id}")
+            nodes = {
+                int(row["node_id"]): row
+                for row in connection.execute(
+                    "SELECT node_id, parent_node_id, chat_message, metadata FROM message_nodes WHERE session_id = ?", (session_id,)
+                )
+            }
+        head = session["main_chain_id"]
+        if head not in nodes:
+            head = max(nodes, default=None)
+        steps: list[JsonObject] = []
+        for message, is_summary in self._db_messages(nodes, head):
+            step = self._db_step(message, is_summary)
+            step["step_id"] = len(steps) + 1
+            steps.append(step)
+        cwd = str(session["working_directory"] or "")
+        transcript: JsonObject = {
+            "schema_version": "ATIF-v1.7",
+            "session_id": session_id,
+            "agent": {"name": "devin", "model_name": str(session["model"] or ""), "extra": {"cwd": cwd, "title": session["title"]}},
+            "steps": steps,
+        }
+        timestamp = epoch_ms_to_iso(int(session["created_at"]) * 1000)
+        return NativeSession("devin", session_id, cwd, timestamp, self._db_path() / session_id, [transcript])
+
+    @staticmethod
+    def _db_messages(nodes: dict[int, _sqlite3.Row], head: int | None) -> list[tuple[JsonObject, bool]]:
+        """``(message, is_summary)`` from the start of the session to ``head``, through compactions."""
+        chain: list[tuple[JsonObject, bool]] = []
+        visited: set[int] = set()
+        current = head
+        while current is not None and current in nodes and current not in visited:
+            visited.add(current)
+            row = nodes[current]
+            source = _json_object(row["metadata"] or "{}").get("summarized_from")
+            is_summary = isinstance(source, int) and source in nodes
+            chain.append((_json_object(row["chat_message"]), is_summary))
+            # The nodes above a summary are only the re-sent system prompt.
+            current = source if is_summary else row["parent_node_id"]
+        chain.reverse()
+        messages: list[tuple[JsonObject, bool]] = []
+        seen: set[str] = set()
+        for message, is_summary in chain:
+            message_id = string_value(message, "message_id")
+            if message_id and message_id in seen:
+                continue
+            seen.add(message_id or "")
+            messages.append((message, is_summary))
+        return messages
+
+    @staticmethod
+    def _db_step(message: JsonObject, is_summary: bool) -> JsonObject:
+        """One ``chat_message`` as an ATIF step, the shape of the older transcript files."""
+        role = string_value(message, "role")
+        metadata = as_object(message.get("metadata")) or {}
+        step: JsonObject = {"timestamp": string_value(metadata, "created_at") or "", "message": message.get("content") or ""}
+        if is_summary:
+            return {**step, "source": "user", "extra": {"compaction": True}}
+        if role == "tool":
+            extensions = as_object(metadata.get("extensions")) or {}
+            result: JsonObject = {
+                "source_call_id": string_value(message, "tool_call_id") or "",
+                "content": message.get("content") or "",
+                "is_error": "chisel/tool_failure" in extensions,
+            }
+            return {**step, "source": "tool", "message": "", "observation": {"results": [result]}}
+        if role == "assistant":
+            calls: list[JsonObject] = []
+            for item in as_list(message.get("tool_calls")) or []:
+                call = as_object(item) or {}
+                arguments = call.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        arguments = _json_loads(arguments.encode("utf-8"))
+                    except ValueError:
+                        arguments = {"input": arguments}
+                calls.append({"tool_call_id": call.get("id"), "function_name": call.get("name"), "arguments": as_object(arguments) or {}})
+            thinking = as_object(message.get("thinking")) or {}
+            return {
+                **step,
+                "source": "agent",
+                "reasoning_content": string_value(thinking, "thinking") or "",
+                "tool_calls": calls,
+                "extra": {"generation_model": string_value(metadata, "generation_model") or ""},
+            }
+        # Devin adds rules, editor state and similar context as system messages, and as user
+        # messages that are not marked as typed by the user.
+        contextual = role != "user" or metadata.get("is_user_input") is not True
+        return {**step, "source": "system" if role == "system" else "user", "extra": {"is_contextual": contextual}}
 
     def _db_row(self, session_id: str) -> dict[str, object] | None:
-        rows = self._db_rows()
-        return rows.get(session_id)
+        return self._db_rows().get(session_id)
 
     def _load_file(self, path: Path) -> NativeSession:
         data = _json_loads(path.read_bytes())
@@ -1168,7 +1298,7 @@ class FactoryStore(SessionStore):
         return None
 
     def destination_path(self, session_id: str, cwd: str) -> Path:
-        return self._active_session_root() / sanitize_claude_cwd(cwd) / f"{session_id}.jsonl"
+        return self._active_session_root() / encode_factory_cwd(cwd) / f"{session_id}.jsonl"
 
     def write(self, path: Path, records: list[JsonObject], *, overwrite: bool = False) -> None:
         JsonlFile(path).write(records, overwrite=overwrite)
@@ -1222,23 +1352,22 @@ class FactoryStore(SessionStore):
             cwd = ""
             timestamp = ""
             message_count = 0
-            with path.open("rb") as handle:
+            with open_jsonl(path) as handle:
                 for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
+                    if line.isspace():
                         continue
-                    value = _json_loads(stripped)
-                    if not isinstance(value, dict):
-                        continue
-                    rtype = value.get("type")
-                    if rtype == "session_start":
-                        session_id = value.get("id", session_id)
-                        cwd = value.get("cwd", cwd)
-                        timestamp = value.get("timestamp", timestamp)
-                    elif rtype == "message":
-                        if not timestamp:
-                            timestamp = value.get("timestamp", timestamp)
+                    rtype = record_type(line)
+                    if rtype == "message":
                         message_count += 1
+                    if rtype == "session_start" or (rtype == "message" and not timestamp):
+                        try:
+                            value = as_object(_json_loads(line)) or {}
+                        except ValueError:
+                            continue
+                        timestamp = string_value(value, "timestamp") or timestamp
+                        if rtype == "session_start":
+                            session_id = string_value(value, "id") or session_id
+                            cwd = string_value(value, "cwd") or cwd
             return SessionSummary("factory", session_id, cwd, timestamp, path, message_count)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"warning: skipped unreadable Factory session {path}: {exc}", file=sys.stderr)
@@ -1526,7 +1655,10 @@ class GrokStore(SessionStore):
 
     @property
     def _grok_db(self) -> Path:
-        return self._grok_home / self._DB_NAME
+        # grok-cli always uses ~/.grok. Only Grok Build honours GROK_HOME.
+        moved = os.environ.get("GROK_HOME")
+        home = Path.home() / ".grok" if moved and Path(moved) == self._grok_home else self._grok_home
+        return home / self._DB_NAME
 
     def _db_connection(self) -> _sqlite3.Connection:
         uri = self._grok_db.resolve().as_uri() + "?mode=ro"
@@ -1800,8 +1932,9 @@ class FreebuffStore(SessionStore):
         raise FileNotFoundError(f"Freebuff session not found: {session_id}")
 
     def load_path(self, path: Path) -> NativeSession:
-        # path may point at a db file or a session thread id is unknown here;
-        # resolve by scanning the db's first thread.
+        """Load ``<database>/<thread id>``, or the first thread of a bare database path."""
+        if path.parent.name == self._DB_NAME:
+            return self._load_file(path.parent, path.name)
         return self._load_file(path, None)
 
     def _find_path(self, session_id: str) -> Path | None:
@@ -1820,20 +1953,24 @@ class FreebuffStore(SessionStore):
         session-id suffix when the project root does not declare an id.
         """
         from session_sdk.paths import opencode_slug
-        from pathlib import PurePath
-        base = PurePath(cwd).name if cwd else "imported"
-        slug = opencode_slug(base)
-        project_id = None
-        if cwd:
-            pid_file = Path(cwd) / ".freebuff" / "project-id"
-            try:
-                if pid_file.is_file():
-                    project_id = pid_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                pass
-        if project_id:
-            return self._active_session_root() / f"{slug}-{project_id}" / self._DB_NAME
-        return self._active_session_root() / f"{slug}-{session_id[:8]}" / self._DB_NAME
+
+        base = re.split(r"[\\/]", cwd.rstrip("\\/"))[-1] if cwd else ""
+        return self._active_session_root() / f"{opencode_slug(base)}-{self._project_id(cwd or session_id)}" / self._DB_NAME
+
+    @staticmethod
+    def _project_id(root: str) -> str:
+        """The project's id from its ``.freebuff/project-id`` file. Without one, an id made from the path,
+        so planning the same project twice gives the same folder. ``write`` then creates the file."""
+        import hashlib
+        import uuid
+
+        try:
+            text = (Path(root) / ".freebuff" / "project-id").read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except (OSError, ValueError):
+            pass
+        return str(uuid.UUID(bytes=hashlib.sha256(root.encode("utf-8", "replace")).digest()[:16], version=4))
 
     def write(self, path: Path, records: list[JsonObject], *, overwrite: bool = False) -> None:
         """Write a Freebuff project DB from records.
@@ -1948,30 +2085,14 @@ class FreebuffStore(SessionStore):
         finally:
             conn.close()
 
-        # Write project.json alongside the db.  Freebuff verifies
-        # project.json.projectId against the project root's
-        # .freebuff/project-id marker and refuses to open the database on
-        # mismatch, so the id must be the project identity UUID -- never a
-        # path.  Fall back to the existing file's id, then a fresh UUID.
-        import uuid as _uuid
-        project_id = None
+        # Freebuff finds a project's database through the .freebuff/project-id file in the project folder:
+        # the database folder's name must end in that id, and project.json must name it too.
         project_path = str(thread.get("project_path") or "")
-        if project_path:
-            pid_file = Path(project_path) / ".freebuff" / "project-id"
-            try:
-                if pid_file.is_file():
-                    project_id = pid_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                pass
-        if not project_id:
-            try:
-                existing_meta = _json_loads((db_path.parent / "project.json").read_bytes())
-                if isinstance(existing_meta, dict) and string_value(existing_meta, "projectId"):
-                    project_id = string_value(existing_meta, "projectId")
-            except Exception:
-                pass
-        if not project_id:
-            project_id = str(_uuid.uuid4())
+        project_id = self._project_id(project_path or str(thread_id))
+        marker = Path(project_path) / ".freebuff" / "project-id"
+        if project_path and Path(project_path).is_dir() and not marker.exists() and db_path.parent.name.endswith(project_id):
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_text(project_id, encoding="utf-8")
         (db_path.parent / "project.json").write_text(
             _json_dumps_pretty({
                 "version": 1,
@@ -2040,7 +2161,7 @@ class FreebuffStore(SessionStore):
                 str(row[0]),
                 str(row[1] or ""),
                 timestamp,
-                db_path,
+                db_path / str(row[0]),
                 int(row[4] or 0),
             ))
         return summaries
@@ -2139,7 +2260,7 @@ CREATE TABLE IF NOT EXISTS messages (
 """
 
 
-def _freebuff_connect(db_path: Path, *, create: bool = False) -> sqlite3.Connection:
+def _freebuff_connect(db_path: Path, *, create: bool = False) -> _sqlite3.Connection:
     """Open a Freebuff SQLite db safely (read-only when possible).
 
     Freebuff Desktop may hold the database open with a WAL journal.  A
@@ -2191,6 +2312,9 @@ class AntigravityStore(SessionStore):
       JSONL mirror of each step, with ``step_index``, ``source``, ``type``, ``status``,
       ``created_at``, ``content``, ``thinking``. This is the primary source we read
       because its text is plain while ``step_payload`` is a Gemini-internal protobuf.
+      ``transcript_full.jsonl`` next to it has the values that this file cuts short.
+
+    The CLI keeps the same layout in ``{antigravity_home}-cli``, which is read too.
 
     Listing is driven by ``conversation_summaries.db`` so sessions show up in the
     order Antigravity itself displays. ``load()`` reads the JSONL transcript when
@@ -2220,22 +2344,47 @@ class AntigravityStore(SessionStore):
     def _brain_root(self) -> Path:
         return self._home / "brain"
 
+    @property
+    def _homes(self) -> list[Path]:
+        """The IDE's data directory, then those of the CLI and other builds next to it."""
+        siblings = [self._home.with_name(f"{self._home.name}-{suffix}") for suffix in ("cli", "ide")]
+        return [self._home, *(home for home in siblings if home.is_dir())]
+
     def _transcript_path(self, session_id: str) -> Path:
         base = self._session_dir or self._brain_root
-        return base / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+        return self._transcript_in(base, session_id)
+
+    @staticmethod
+    def _transcript_in(brain: Path, session_id: str) -> Path:
+        return brain / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+    def _find_path(self, session_id: str) -> Path | None:
+        roots = [self._session_dir] if self._session_dir is not None else [home / "brain" for home in self._homes]
+        for root in roots:
+            path = self._transcript_in(root, session_id)
+            if path.is_file():
+                return path
+        return None
 
     def list(self, *, workers: int = 1) -> list[SessionSummary]:
-        if not self._summaries_db.is_file():
-            return []
-        return self._cached(self._summaries_from_db, self._summaries_db)
+        """Conversations that have a transcript. The index also names older conversations that exist
+        only as encrypted ``.pb`` files, which cannot be read, so those are left out."""
+        summaries: list[SessionSummary] = []
+        for home in self._homes:
+            database = home / self._SUMMARIES_DB
+            if database.is_file():
+                summaries.extend(self._cached(self._summaries_from_db, database))
+        summaries = [summary for summary in summaries if summary.path.is_file()]
+        summaries.sort(key=lambda summary: summary.timestamp, reverse=True)
+        return summaries
 
     def list_metadata(self, *, workers: int = 1) -> list[SessionSummary]:
         return self.list(workers=workers)
 
     def load(self, session_id: str) -> NativeSession:
-        path = self._transcript_path(session_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"Antigravity transcript not found for {session_id}: {path}")
+        path = self._find_path(session_id)
+        if path is None:
+            raise FileNotFoundError(f"Antigravity transcript not found for {session_id}: {self._transcript_path(session_id)}")
         return self._load_file(path)
 
     def load_path(self, path: Path) -> NativeSession:
@@ -2266,10 +2415,9 @@ class AntigravityStore(SessionStore):
             elif isinstance(record, dict):
                 transcript_rows.append(record)
 
-        with open(destination, "wb") as handle:
-            for row in transcript_rows:
-                handle.write(_dumps(row))
-                handle.write(b"\n")
+        # Antigravity keeps both files. transcript.jsonl has long values cut, and ours are not cut.
+        for target in (destination, destination.with_name("transcript_full.jsonl")):
+            JsonlFile(target).write(transcript_rows, overwrite=True)
 
         self._upsert_summary(summary)
 
@@ -2317,6 +2465,16 @@ class AntigravityStore(SessionStore):
         finally:
             connection.close()
 
+    @staticmethod
+    def _iso(value: object) -> str:
+        """The index has ``2026-12-30 10:00:00.1234567+02:00``. Every other provider has UTC with a ``T`` and ``Z``."""
+        text = str(value or "")
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return text
+        return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
     def _summaries_from_db(self, db_path: Path) -> list[SessionSummary]:
         from session_sdk.paths import decode_antigravity_workspace_uris
 
@@ -2344,7 +2502,7 @@ class AntigravityStore(SessionStore):
             if not session_id:
                 continue
             cwd = decode_antigravity_workspace_uris(str(row["workspace_uris"] or ""))
-            timestamp = str(row["last_modified_time"] or "")
+            timestamp = self._iso(row["last_modified_time"])
             count = int(row["step_count"] or 0)
             results.append(
                 SessionSummary(
@@ -2352,7 +2510,7 @@ class AntigravityStore(SessionStore):
                     session_id=session_id,
                     cwd=cwd,
                     timestamp=timestamp,
-                    path=self._transcript_path(session_id),
+                    path=self._transcript_in(self._session_dir or db_path.parent / "brain", session_id),
                     message_count=count,
                 )
             )
@@ -2362,11 +2520,14 @@ class AntigravityStore(SessionStore):
         from session_sdk.paths import decode_antigravity_workspace_uris
 
         session_id = path.parent.parent.parent.name  # brain/<id>/.system_generated/logs/transcript.jsonl
-        records = JsonlFile(path).read()
-        meta = self._summary_for(session_id) if self._summaries_db.is_file() else None
+        # transcript.jsonl cuts long messages, arguments and outputs. The full copy is newer, so older sessions lack it.
+        full = path.with_name("transcript_full.jsonl")
+        records = JsonlFile(full if full.is_file() else path).read()
+        home = self._home if self._session_dir is not None else path.parents[4]
+        meta = self._summary_for(session_id, home / self._SUMMARIES_DB)
         if meta is not None:
             cwd = decode_antigravity_workspace_uris(str(meta.get("workspace_uris") or ""))
-            timestamp = str(meta.get("last_modified_time") or "")
+            timestamp = self._iso(meta.get("last_modified_time"))
         else:
             cwd = ""
             timestamp = ""
@@ -2377,9 +2538,12 @@ class AntigravityStore(SessionStore):
                     break
         return NativeSession(self.provider_name, session_id, cwd, timestamp, path, records)
 
-    def _summary_for(self, session_id: str) -> dict[str, object] | None:
+    @staticmethod
+    def _summary_for(session_id: str, database: Path) -> dict[str, object] | None:
+        if not database.is_file():
+            return None
         try:
-            uri = self._summaries_db.resolve().as_uri() + "?mode=ro"
+            uri = database.resolve().as_uri() + "?mode=ro"
             connection = _sqlite3.connect(uri, uri=True)
         except (_sqlite3.OperationalError, OSError):
             return None
@@ -2481,6 +2645,14 @@ def _location_directory(info: JsonObject) -> str:
 
 
 class OpenCodeStore(SessionStore):
+    """OpenCode sessions, from its SQLite database and from export files in ``session-export/``.
+
+    OpenCode 1.x keeps ``session``, ``message`` and ``part`` tables. 2.x keeps ``session_v2``,
+    ``session_message`` and ``session_part``. Both are read as the export shape of that version.
+    The database is ``opencode.db``, or ``opencode-<channel>.db`` for other release channels; the CLI
+    and the desktop app share it. A database session has the virtual path ``<database>/<session id>``.
+    """
+
     provider_name = "opencode"
 
     def __init__(self, data_home: Path, session_dir: Path | None = None) -> None:
@@ -2494,20 +2666,32 @@ class OpenCodeStore(SessionStore):
         return self._data_home
 
     def list(self, *, workers: int = 1) -> list[SessionSummary]:
+        summaries: list[SessionSummary] = []
+        for database in self._databases():
+            summaries.extend(self._cached(self._db_summaries, database))
         paths = self._session_paths()
         if workers <= 1 or len(paths) <= 1:
-            return [s for path in paths if (s := self._cached(self._safe_summary, path)) is not None]
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(workers, len(paths)), thread_name_prefix="oc-list") as executor:
-            results = list(executor.map(lambda p: self._cached(self._safe_summary, p), paths))
-        return [s for s in results if s is not None]
+            files = [self._cached(self._safe_summary, path) for path in paths]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(workers, len(paths)), thread_name_prefix="oc-list") as executor:
+                files = list(executor.map(lambda p: self._cached(self._safe_summary, p), paths))
+        summaries.extend(s for s in files if s is not None)
+        # The same session can be in two databases, or in a database and an export of it.
+        unique: dict[str, SessionSummary] = {}
+        for summary in summaries:
+            unique.setdefault(summary.session_id, summary)
+        return list(unique.values())
 
     def load(self, session_id: str) -> NativeSession:
+        for database in self._databases():
+            session = self._load_db_session(database, session_id)
+            if session is not None:
+                return session
         path = self._find_path(session_id)
         if path is not None:
             return self._load_file(path)
-        # Newer OpenCode versions keep sessions in SQLite only. When no JSON export has
-        # been made yet, ask the official CLI for the export shape this store parses.
+        # The session may be in a database we did not find. Ask the official CLI for its export.
         path = self._export_via_cli(session_id)
         if path is not None:
             return self._load_file(path)
@@ -2558,7 +2742,100 @@ class OpenCodeStore(SessionStore):
             return None
 
     def load_path(self, path: Path) -> NativeSession:
+        if path.parent.suffix == ".db":
+            session = self._load_db_session(path.parent, path.name)
+            if session is None:
+                raise FileNotFoundError(f"OpenCode session not found: {path}")
+            return session
         return self._load_file(path)
+
+    def _databases(self) -> list[Path]:
+        """OpenCode's databases. None when the caller chose an export directory of its own."""
+        if self._session_dir is not None:
+            return []
+        override = os.environ.get("OPENCODE_DB")
+        if override and override != ":memory:" and self._data_home == WindowsDefaults().opencode_data_home:
+            database = self._data_home / override
+            return [database] if database.is_file() else []
+        return sorted(self._data_home.glob("opencode*.db"))
+
+    # (session table, message table, part table), newest layout first. A migrated database can hold both.
+    _DB_LAYOUTS = (("session_v2", "session_message", "session_part"), ("session", "message", "part"))
+
+    @classmethod
+    def _db_layouts(cls, connection: _sqlite3.Connection) -> list[tuple[str, str, str]]:
+        tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        return [layout for layout in cls._DB_LAYOUTS if layout[0] in tables and layout[1] in tables]
+
+    def _db_summaries(self, database: Path) -> list[SessionSummary]:
+        found: dict[str, SessionSummary] = {}
+        try:
+            with closing(_open_readonly(database)) as connection:
+                for session_table, message_table, _ in self._db_layouts(connection):
+                    kind = "m.type" if message_table == "session_message" else "json_extract(m.data, '$.role')"
+                    for row in connection.execute(
+                        f"SELECT s.id, s.directory, s.time_created, (SELECT COUNT(*) FROM {message_table} m "
+                        f"WHERE m.session_id = s.id AND {kind} IN ('user', 'assistant')) AS count "
+                        f"FROM {session_table} s ORDER BY s.time_created DESC"
+                    ):
+                        sid = str(row["id"])
+                        if sid not in found:
+                            found[sid] = SessionSummary("opencode", sid, str(row["directory"] or ""), epoch_ms_to_iso(int(row["time_created"])), database / sid, int(row["count"]))
+        except _sqlite3.Error as exc:
+            print(f"warning: skipped unreadable OpenCode database {database}: {exc}", file=sys.stderr)
+        return list(found.values())
+
+    def _load_db_session(self, database: Path, session_id: str) -> NativeSession | None:
+        try:
+            with closing(_open_readonly(database)) as connection:
+                for session_table, message_table, part_table in self._db_layouts(connection):
+                    row = connection.execute(f"SELECT * FROM {session_table} WHERE id = ?", (session_id,)).fetchone()
+                    if row is None:
+                        continue
+                    read = self._db_messages_v2 if message_table == "session_message" else self._db_messages_v1
+                    cwd = str(row["directory"] or "")
+                    export: JsonObject = {
+                        "info": {
+                            "id": session_id,
+                            "directory": cwd,
+                            "title": row["title"],
+                            "version": row["version"],
+                            "time": {"created": row["time_created"], "updated": row["time_updated"]},
+                        },
+                        "messages": read(connection, message_table, part_table, session_id),
+                    }
+                    return NativeSession("opencode", session_id, cwd, epoch_ms_to_iso(int(row["time_created"])), database / session_id, [export])
+        except _sqlite3.Error as exc:
+            print(f"warning: could not read OpenCode database {database}: {exc}", file=sys.stderr)
+        return None
+
+    @staticmethod
+    def _db_messages_v1(connection: _sqlite3.Connection, message_table: str, part_table: str, session_id: str) -> list[JsonObject]:
+        parts: dict[str, list[JsonObject]] = {}
+        for row in connection.execute(f"SELECT id, message_id, data FROM {part_table} WHERE session_id = ? ORDER BY message_id, id", (session_id,)):
+            parts.setdefault(str(row["message_id"]), []).append({**_json_object(row["data"]), "id": str(row["id"])})
+        return [
+            {"info": {**_json_object(row["data"]), "id": str(row["id"]), "sessionID": session_id}, "parts": parts.get(str(row["id"]), [])}
+            for row in connection.execute(f"SELECT id, data FROM {message_table} WHERE session_id = ? ORDER BY time_created, id", (session_id,))
+        ]
+
+    @staticmethod
+    def _db_messages_v2(connection: _sqlite3.Connection, message_table: str, part_table: str, session_id: str) -> list[JsonObject]:
+        parts: dict[str, list[JsonObject]] = {}
+        # session_part came later than session_message. Before it, content was stored in the message.
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (part_table,)).fetchone():
+            for row in connection.execute(
+                f"SELECT message_id, type, data FROM {part_table} WHERE session_id = ? ORDER BY message_id, ordinal", (session_id,)
+            ):
+                parts.setdefault(str(row["message_id"]), []).append({**_json_object(row["data"]), "type": str(row["type"])})
+        messages: list[JsonObject] = []
+        for row in connection.execute(f"SELECT id, type, data FROM {message_table} WHERE session_id = ? ORDER BY seq", (session_id,)):
+            message: JsonObject = {**_json_object(row["data"]), "id": str(row["id"]), "type": str(row["type"])}
+            stored = parts.get(str(row["id"]))
+            if stored:
+                message["content"] = [*stored, *(as_list(message.get("content")) or [])]
+            messages.append(message)
+        return messages
 
     def _find_path(self, session_id: str) -> Path | None:
         index = self._id_index_cache()
@@ -2657,8 +2934,8 @@ class OpenCodeStore(SessionStore):
 # name (T3 Code packages/contracts/src/providerInstance.ts, defaultInstanceIdForDriver), and the
 # model is DEFAULT_MODEL_BY_PROVIDER (packages/contracts/src/model.ts). Keep in sync with T3.
 T3_PROVIDER_DRIVERS: dict[str, str] = {
-    "codex": "gpt-6-astra",
-    "claudeAgent": "claude-fable-5-1",
+    "codex": "gpt-6.3-astra",
+    "claudeAgent": "claude-opus-5-6",
     "opencode": "openai/gpt-5",
     "pi": "default",
     "grok": "grok-build",
@@ -2676,7 +2953,7 @@ class T3WriteError(RuntimeError):
 def _live_userdata() -> Path:
     """The live T3 data directory. Writes must never target it."""
     env = os.environ.get("T3CODE_HOME")
-    base = Path(env) if env else Path.home() / ".t3"
+    base = Path(env).expanduser() if env else Path.home() / ".t3"
     return base / "userdata"
 
 
@@ -2884,8 +3161,8 @@ class T3Store(SessionStore):
             records=records,
         )
 
-    @staticmethod
-    def _v2_records(connection: _sqlite3.Connection, thread: _T3Thread) -> list[JsonObject]:
+    @classmethod
+    def _v2_records(cls, connection: _sqlite3.Connection, thread: _T3Thread) -> list[JsonObject]:
         rows = connection.execute(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? ORDER BY created_at ASC, message_id ASC",
             (thread.thread_id,),
@@ -2894,6 +3171,14 @@ class T3Store(SessionStore):
         for row in rows:
             payload = _json_object(row["payload_json"])
             records.append(_t3_record(payload.get("role"), payload.get("text"), payload.get("createdAt"), thread))
+        if cls._has_table(connection, "orchestration_v2_projection_turn_items"):
+            items = connection.execute(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC",
+                (thread.thread_id,),
+            )
+            records.extend(record for row in items if (record := _t3_item_record(_json_object(row["payload_json"]), thread)) is not None)
+            # Messages and items are separate tables. Items come first on a tie, since a turn's work precedes its answer.
+            records.sort(key=lambda record: (str(record["created_at"]), record["role"] != "user", record["role"] == "assistant"))
         return records
 
     @staticmethod
@@ -3077,6 +3362,38 @@ def _t3_record(role: object, text: object, created_at: object, thread: _T3Thread
         "instance_id": thread.instance_id,
         "model": thread.model,
     }
+
+
+def _t3_item_record(item: JsonObject, thread: _T3Thread) -> JsonObject | None:
+    """A reasoning or tool item of a turn (T3 Code packages/contracts/src/orchestrationV2.ts,
+    turnItemSchema). Other items, such as approvals and checkpoints, return None."""
+    kind = item.get("type")
+    at = item.get("startedAt") or item.get("completedAt") or item.get("updatedAt")
+    if kind == "reasoning":
+        return _t3_record("reasoning", item.get("text"), at, thread)
+    output = item.get("output")
+    arguments: JsonObject
+    if kind == "command_execution":
+        name, arguments = "bash", {"command": item.get("input") or ""}
+    elif kind == "dynamic_tool":
+        name = item.get("toolName") or "tool"
+        value = item.get("input")
+        arguments = value if isinstance(value, dict) else {"input": value}
+    elif kind == "file_change":
+        name = "edit"
+        keys = {"fileName": "path", "operation": "operation", "oldStr": "old_string", "newStr": "new_string", "diffStr": "diff", "changes": "changes"}
+        arguments = {target: item[key] for key, target in keys.items() if item.get(key) is not None}
+    elif kind in ("file_search", "web_search"):
+        name = str(kind)
+        arguments = {key: item[key] for key in ("pattern", "patterns") if item.get(key) is not None}
+        output = item.get("results")
+    else:
+        return None
+    if output is not None and not isinstance(output, str):
+        output = json.dumps(output, ensure_ascii=False)
+    exit_code = item.get("exitCode")
+    failed = item.get("status") == "failed" or item.get("outputIndicatesFailure") is True or (isinstance(exit_code, int) and exit_code != 0)
+    return {**_t3_record("tool", "", at, thread), "call_id": item.get("id"), "name": name, "arguments": arguments, "output": output, "is_error": failed}
 
 
 # grok-cli schema (superagent-ai/grok-cli src/storage/migrations.ts, user_version 3).

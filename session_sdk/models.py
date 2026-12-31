@@ -18,10 +18,7 @@ class SessionSummary:
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
-    """A tool invocation made by an assistant message, with its recorded result if any.
-
-    Only the Pi builder writes these. Other builders keep text only.
-    """
+    """A tool invocation made by an assistant message, with its recorded result if any."""
 
     id: str
     name: str
@@ -40,7 +37,7 @@ class TextMessage:
     api: str | None = None
     is_compaction: bool = False
     is_contextual: bool = False
-    # Model reasoning, when the source keeps it (Freebuff reasoning parts). Only the Pi builder writes it.
+    # Model reasoning, when the source keeps it.
     thinking: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
 

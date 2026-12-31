@@ -1,7 +1,7 @@
 [project]
 name = "unisessions"
-version = "0.5.0"
-description = "Convert AI coding CLI sessions between Codex, Claude Code, Pi, OpenCode, Devin, Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, and OMP (oh-my-pi). SDK, CLI, MCP chat recall, and trace export for fine-tuning."
+version = "0.6.0"
+description = "Convert AI coding agent sessions between Claude Code, Codex, OpenCode, Pi, Antigravity, Devin, Windsurf, Grok, Factory and more, with tool calls and reasoning. CLI, SDK and MCP server."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -24,6 +24,10 @@ keywords = [
     "model-context-protocol",
     "codex-cli",
     "claude-code",
+    "codex",
+    "devin",
+    "factory-droid",
+    "fine-tuning",
     "opencode",
     "pi-coding-agent",
     "windsurf",
@@ -36,6 +40,12 @@ keywords = [
     "codebuff",
     "oh-my-pi",
     "omp",
+    "commandcode",
+    "command-code",
+    "antigravity",
+    "google-antigravity",
+    "t3",
+    "t3-code",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -44,12 +54,15 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Environment :: Console",
     "Topic :: Software Development :: Code Generators",
     "Topic :: Utilities",
 ]
 dependencies = [
     "tiktoken>=0.7.0",
     "cryptography>=42.0.0",
+    "zstandard>=0.22.0",
 ]
 
 [project.optional-dependencies]
@@ -62,11 +75,14 @@ fast = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/vibheksoni/session-export"
+Homepage = "https://vibheksoni.com/session-export/"
+Documentation = "https://vibheksoni.com/session-export/"
+Changelog = "https://github.com/vibheksoni/session-export/releases"
 Repository = "https://github.com/vibheksoni/session-export"
 Issues = "https://github.com/vibheksoni/session-export/issues"
 
 [project.scripts]
+unisessions = "unisessions.cli:main"
 unisessions-mcp = "unisessions.mcp_server:main"
 
 [tool.setuptools]

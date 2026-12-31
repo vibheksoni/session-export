@@ -1,7 +1,7 @@
 """Connect to the UniSessions MCP server as a client.
 
 This example uses the fastmcp Client to call the MCP server's tools
-(list_chats, index_status, refresh_chats_index, search_chats) via stdio.
+(list_chats, index_status, refresh_chats_index, search_chats, search_sessions) via stdio.
 
 Usage:
     python examples/mcp_client.py [query]
@@ -18,17 +18,21 @@ import sys
 from pathlib import Path
 
 from fastmcp import Client
-from fastmcp.client.transports import PythonStdioTransport
+from fastmcp.client.transports import StdioTransport
 
 
-def _server_script() -> Path:
-    """Resolve the path to the MCP server module."""
-    root = Path(__file__).resolve().parent.parent
-    return root / "unisessions" / "mcp_server.py"
+def _repo_root() -> Path:
+    """The repository root, where the unisessions and session_sdk packages live."""
+    return Path(__file__).resolve().parent.parent
 
 
 async def run(query: str | None) -> int:
-    transport = PythonStdioTransport(script_path=str(_server_script()))
+    # Run the server as a module from the repo root, so its imports resolve to this checkout.
+    transport = StdioTransport(
+        command=sys.executable,
+        args=["-m", "unisessions.mcp_server"],
+        cwd=str(_repo_root()),
+    )
 
     async with Client(transport) as client:
         # Step 1: List chats across all providers

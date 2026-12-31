@@ -1,6 +1,6 @@
 site_name: UniSessions
-site_description: Convert AI coding CLI sessions between Codex, Claude Code, Pi, OpenCode, Devin, and Factory. SDK, CLI, MCP chat recall, and trace export.
-site_url: https://vibheksoni.github.io/session-export/
+site_description: Convert AI coding sessions between Claude Code, Codex, OpenCode, Pi, Antigravity, Devin, Windsurf, Grok and more, with tool calls and reasoning. CLI, Python SDK and MCP server.
+site_url: https://vibheksoni.com/session-export/
 repo_url: https://github.com/vibheksoni/session-export
 repo_name: vibheksoni/session-export
 edit_uri: edit/main/docs/
@@ -9,6 +9,7 @@ docs_dir: docs
 
 theme:
   name: material
+  custom_dir: overrides
   font:
     text: Inter
     code: JetBrains Mono
@@ -50,6 +51,7 @@ nav:
     - Installation: installation.md
     - Quick Start: quickstart.md
   - Guides:
+    - Move a Session: convert-sessions.md
     - CLI Reference: cli.md
     - Trace Export: traces.md
     - MCP Server: mcp-server.md

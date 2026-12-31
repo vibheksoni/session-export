@@ -1,20 +1,44 @@
-"""List sessions from all providers using the UniSessions SDK."""
+"""List sessions from every provider using the UniSessions SDK."""
 
 from __future__ import annotations
 
 import sys
 
-from session_sdk import WindowsDefaults
-from session_sdk.stores import ClaudeStore, CodexStore, OpenCodeStore, PiStore
+from session_sdk import (
+    AntigravityStore,
+    ClaudeStore,
+    CodexStore,
+    CommandCodeStore,
+    DevinStore,
+    FactoryStore,
+    FreebuffStore,
+    GrokStore,
+    OmpStore,
+    OpenCodeStore,
+    PiStore,
+    T3Store,
+    WindowsDefaults,
+    WindsurfStore,
+)
+from session_sdk.stores import SessionStore
 
 
 def main() -> int:
     defaults = WindowsDefaults()
-    stores: list[tuple[str, CodexStore | PiStore | OpenCodeStore | ClaudeStore]] = [
+    stores: list[tuple[str, SessionStore]] = [
         ("codex", CodexStore(defaults.codex_home)),
         ("pi", PiStore(defaults.pi_agent_home)),
         ("opencode", OpenCodeStore(defaults.opencode_data_home)),
         ("claude", ClaudeStore(defaults.claude_home)),
+        ("devin", DevinStore(defaults.devin_home)),
+        ("factory", FactoryStore(defaults.factory_home)),
+        ("windsurf", WindsurfStore(defaults.windsurf_home)),
+        ("grok", GrokStore(defaults.grok_home)),
+        ("freebuff", FreebuffStore(defaults.freebuff_home)),
+        ("antigravity", AntigravityStore(defaults.antigravity_home)),
+        ("omp", OmpStore(defaults.omp_agent_home)),
+        ("commandcode", CommandCodeStore(defaults.commandcode_home)),
+        ("t3", T3Store(defaults.t3_home)),
     ]
 
     for name, store in stores:

@@ -14,9 +14,23 @@ import os
 import sys
 from pathlib import Path
 
-from session_sdk.paths import WindowsDefaults
-from session_sdk.search import SessionSearchEngine
-from session_sdk.stores import ClaudeStore, CodexStore, OpenCodeStore, PiStore
+from session_sdk import (
+    AntigravityStore,
+    ClaudeStore,
+    CodexStore,
+    CommandCodeStore,
+    DevinStore,
+    FactoryStore,
+    FreebuffStore,
+    GrokStore,
+    OmpStore,
+    OpenCodeStore,
+    PiStore,
+    SessionSearchEngine,
+    T3Store,
+    WindowsDefaults,
+    WindsurfStore,
+)
 
 
 def default_index_path() -> Path:
@@ -31,7 +45,14 @@ def default_index_path() -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Search across sessions using the SDK search engine.")
     parser.add_argument("query", nargs="?", default=None, help="Search query text")
-    parser.add_argument("--provider", default="all", choices=("all", "codex", "pi", "opencode", "claude"))
+    parser.add_argument(
+        "--provider",
+        default="all",
+        choices=(
+            "all", "codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok",
+            "freebuff", "antigravity", "omp", "commandcode", "t3",
+        ),
+    )
     parser.add_argument("--role", default=None, choices=("user", "assistant"))
     parser.add_argument("--cwd", default=None, help="Filter by project cwd")
     parser.add_argument("--max-results", type=int, default=20, help="Maximum results (default: 20)")
@@ -49,7 +70,16 @@ def main() -> int:
         PiStore(defaults.pi_agent_home),
         OpenCodeStore(defaults.opencode_data_home),
         default_index_path(),
-        ClaudeStore(defaults.claude_home),
+        claude=ClaudeStore(defaults.claude_home),
+        devin=DevinStore(defaults.devin_home),
+        factory=FactoryStore(defaults.factory_home),
+        windsurf=WindsurfStore(defaults.windsurf_home),
+        grok=GrokStore(defaults.grok_home),
+        freebuff=FreebuffStore(defaults.freebuff_home),
+        antigravity=AntigravityStore(defaults.antigravity_home),
+        t3=T3Store(defaults.t3_home),
+        omp=OmpStore(defaults.omp_agent_home),
+        commandcode=CommandCodeStore(defaults.commandcode_home),
     )
 
     try:

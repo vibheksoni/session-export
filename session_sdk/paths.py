@@ -41,6 +41,9 @@ class WindowsDefaults:
 
     @property
     def codex_home(self) -> Path:
+        env = os.environ.get("CODEX_HOME")
+        if env:
+            return Path(env)
         return self._home / ".codex"
 
     @property
@@ -49,7 +52,8 @@ class WindowsDefaults:
 
     @property
     def pi_agent_home(self) -> Path:
-        return self.pi_home / "agent"
+        env = os.environ.get("PI_CODING_AGENT_DIR")
+        return Path(env).expanduser() if env else self.pi_home / "agent"
 
     @property
     def pi_dcp_home(self) -> Path:
@@ -60,21 +64,17 @@ class WindowsDefaults:
         env = os.environ.get("OPENCODE_GLOBAL_DATA_DIR")
         if env:
             return Path(env)
-        if sys.platform == "win32":
-            # OpenCode (Bun-based) keeps its global data in ~/.local/share/opencode on
-            # Windows too. Only fall back to %APPDATA%/opencode when that does not exist,
-            # so both layouts resolve to the directory that actually holds the data.
-            xdg_like = self._home / ".local" / "share" / "opencode"
-            if xdg_like.exists():
-                return xdg_like
-            appdata = os.environ.get("APPDATA")
-            if appdata:
-                return Path(appdata) / "opencode"
-            return self._home / "AppData" / "Roaming" / "opencode"
+        # OpenCode reads XDG_DATA_HOME on every platform, Windows and macOS included.
         xdg_data = os.environ.get("XDG_DATA_HOME")
         if xdg_data:
             return Path(xdg_data) / "opencode"
-        return Path.home() / ".local" / "share" / "opencode"
+        default = self._home / ".local" / "share" / "opencode"
+        if sys.platform == "win32" and not default.exists():
+            appdata = os.environ.get("APPDATA")
+            legacy = Path(appdata) / "opencode" if appdata else self._home / "AppData" / "Roaming" / "opencode"
+            if legacy.exists():
+                return legacy
+        return default
 
     @property
     def claude_home(self) -> Path:
@@ -100,7 +100,7 @@ class WindowsDefaults:
 
     @property
     def factory_home(self) -> Path:
-        env = os.environ.get("FACTORY_CONFIG_DIR")
+        env = os.environ.get("FACTORY_HOME_OVERRIDE")
         if env:
             return Path(env)
         return self._home / ".factory"
@@ -121,16 +121,17 @@ class WindowsDefaults:
 
     @property
     def freebuff_home(self) -> Path:
-        env = os.environ.get("FREEBUFF_CONFIG_DIR")
-        if env:
-            return Path(env)
+        # The desktop app's own variable. FREEBUFF_CONFIG_DIR belongs to the CLI, which stores chats differently.
+        state = os.environ.get("FREEBUFF_DESKTOP_STATE_PATH")
+        if state:
+            return Path(state).parent
         return self._home / ".config" / "freebuff-desktop"
 
     @property
     def t3_home(self) -> Path:
         env = os.environ.get("T3CODE_HOME")
         if env:
-            return Path(env)
+            return Path(env).expanduser()
         return self._home / ".t3"
 
     @property
@@ -185,12 +186,19 @@ def pi_filename_timestamp(timestamp: str) -> str:
     return timestamp.replace(":", "-").replace(".", "-")
 
 
+def unisessions_cache_dir() -> Path:
+    """Where this tool keeps its own caches: ``unisessions`` in ``LOCALAPPDATA``, ``XDG_CACHE_HOME`` or ``~/.cache``."""
+    root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+    return (Path(root) if root else Path.home() / ".cache") / "unisessions"
+
+
 def codex_filename_timestamp(timestamp: str) -> str:
-    return timestamp.replace(":", "-").replace(".", "-").replace("Z", "")
+    # Whole seconds only. Codex does not list a rollout file whose name has a fraction.
+    return timestamp[:19].replace(" ", "T").replace(":", "-")
 
 
 def codex_date_parts(timestamp: str) -> tuple[str, str, str]:
-    date_part = timestamp.split("T", 1)[0]
+    date_part = timestamp[:10]
     year, month, day = date_part.split("-", 2)
     return year, month, day
 
@@ -256,6 +264,18 @@ def opencode_id(prefix: Literal["ses", "msg", "prt"], timestamp: str) -> str:
     return f"{prefix}_{hex_part}{_random_base62(14)}"
 
 
+class OpenCodeIdSequence:
+    """Message and part ids that sort in the order they were made. OpenCode 1.x orders the parts of a
+    message by id, and ids made in the same millisecond by ``opencode_id`` differ only at random."""
+
+    def __init__(self) -> None:
+        self._last = 0
+
+    def next(self, prefix: Literal["msg", "prt"], timestamp: str) -> str:
+        self._last = max(self._last + 1, iso_to_epoch_ms(timestamp) * 0x1000 + 1)
+        return f"{prefix}_{self._last & ((1 << 48) - 1):012x}{_random_base62(14)}"
+
+
 def opencode_slug(text: str) -> str:
     value = "".join(ch.lower() if ch.isalnum() else "-" for ch in text.strip())
     parts = [part for part in value.split("-") if part]
@@ -263,9 +283,33 @@ def opencode_slug(text: str) -> str:
 
 
 def sanitize_claude_cwd(cwd: str) -> str:
-    sanitized = cwd.replace("\\?\\", "")
-    sanitized = "".join(ch if ch.isalnum() else "-" for ch in sanitized)
-    return sanitized
+    """Claude Code's folder for a cwd: every character but ASCII letters and digits is ``-``. A name over
+    200 characters is cut there and ends in a hash of the whole path."""
+    path = cwd.replace("\\\\?\\", "")
+    # JavaScript works on UTF-16 units, so an emoji counts as two characters.
+    encoded = path.encode("utf-16-le", "surrogatepass")
+    units = [int.from_bytes(encoded[i : i + 2], "little") for i in range(0, len(encoded), 2)]
+    name = "".join(chr(unit) if unit < 128 and chr(unit).isalnum() else "-" for unit in units)
+    if len(name) <= 200:
+        return name
+    value = 0
+    for unit in units:
+        value = (value * 31 + unit) & 0xFFFFFFFF
+    value = abs(value - (1 << 32) if value >= 1 << 31 else value)
+    digits = ""
+    while value:
+        value, digit = divmod(value, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + digits
+    return f"{name[:200]}-{digits or '0'}"
+
+
+def encode_factory_cwd(cwd: str) -> str:
+    """Factory's folder for a cwd: ``C:\\Users\\me\\app.v2`` is ``-C-Users-me-app.v2``. Letters, digits,
+    ``.``, ``_`` and ``-`` stay, and each run of other characters is one ``-``."""
+    path = cwd.replace("\\\\?\\", "").rstrip("\\/")
+    if len(path) > 1 and path[1] == ":":
+        path = path[0].upper() + path[1:]
+    return "-" + re.sub(r"[^A-Za-z0-9._-]+", "-", path).lstrip("-")
 
 
 def encode_pi_cwd(cwd: str) -> str:
@@ -375,13 +419,30 @@ def encode_omp_cwd(cwd: str, *, home: Path | None = None, temp_root: Path | None
     return _encode_omp_absolute(canonical)
 
 
-_COMMANDCODE_SLUG_RE = re.compile(r"[^a-z0-9]+")
+# Letters that Unicode does not split into a base letter and an accent.
+_SLUG_LETTERS = str.maketrans({
+    "ß": "ss", "æ": "ae", "Æ": "AE", "ø": "o", "Ø": "O", "œ": "oe", "Œ": "OE", "ł": "l", "Ł": "L",
+    "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th", "Þ": "TH", "ı": "i",
+    "ä": "ae", "Ä": "Ae", "ö": "oe", "Ö": "Oe", "ü": "ue", "Ü": "Ue", "&": " and ",
+})
 
 
 def encode_commandcode_cwd(cwd: str) -> str:
-    """Command Code's project folder for a cwd: lowercase, with each run of other characters as ``-``.
-    An absolute Windows path with a drive letter and folders becomes one hyphenated name. An empty cwd is ``root``."""
-    return _COMMANDCODE_SLUG_RE.sub("-", cwd.lower()).strip("-") or "root"
+    """Command Code's project folder for a cwd, by the rules of the ``@sindresorhus/slugify`` package it uses.
+
+    Accents are dropped, words are split at capitals (``MyApp`` becomes ``my-app``), and each run of
+    other characters becomes ``-``. An empty cwd is ``root``. Scripts other than Latin are not
+    transliterated here, so a cwd with such letters can get another folder than Command Code's own."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", unicodedata.normalize("NFC", cwd).translate(_SLUG_LETTERS))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"([A-Z]{2,})([0-9]+)", r"\1 \2", text)
+    text = re.sub(r"([a-z0-9]+)([A-Z]{2,})", r"\1 \2", text)
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"([A-Z]+)([A-Z][a-rt-z0-9]+)", r"\1 \2", text)
+    text = re.sub(r"([a-z0-9]+)'([ts])(\s|$)", r"\1\2\3", text.lower())
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-") or "root"
 
 
 def encode_grok_cwd_dirname(cwd: str) -> str:

@@ -11,9 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 from session_sdk.options import current_options
 from session_sdk.json_types import JsonObject, as_list, as_object, as_str, sequence_to_text, string_value
-from session_sdk.jsonl import _loads
+from session_sdk.jsonl import _loads, open_jsonl
 from session_sdk.models import ConversionPlan, NativeSession, TextMessage, ToolCall
-from session_sdk.paths import SessionIdFactory, epoch_ms_to_iso, iso_to_epoch_ms, opencode_id, opencode_slug, stable_opencode_id, stable_session_uuid
+from session_sdk.paths import OpenCodeIdSequence, SessionIdFactory, epoch_ms_to_iso, iso_to_epoch_ms, opencode_id, opencode_slug, stable_opencode_id, stable_session_uuid
 from session_sdk.windsurf_pb import (
     VARIANT_CODE_ACTION,
     VARIANT_ERROR_MESSAGE,
@@ -66,7 +66,7 @@ from session_sdk.stores import (
 
 def _count_jsonl_records(path: Path) -> int:
     count = 0
-    with path.open("rb") as f:
+    with open_jsonl(path) as f:
         for line in f:
             if line.strip():
                 count += 1
@@ -115,20 +115,19 @@ _WINDSURF_TOOL_VARIANTS = frozenset({VARIANT_RUN_COMMAND, VARIANT_GREP, VARIANT_
 
 
 def _apply_options(messages: list[TextMessage]) -> list[TextMessage]:
-    """Drop thinking and tool calls that the current ConversionOptions switch off. An assistant turn
-    left with nothing (no text, thinking, or tool call) is dropped too."""
+    """Leave out what the current ConversionOptions switch off. An assistant turn left with nothing
+    (no text, thinking, or tool call) is dropped too."""
     options = current_options()
-    if options.include_thinking and options.include_tool_calls:
+    if options.carries_everything:
         return messages
     shaped: list[TextMessage] = []
     for message in messages:
-        changes: dict[str, object] = {}
-        if not options.include_thinking and message.thinking:
-            changes["thinking"] = None
-        if not options.include_tool_calls and message.tool_calls:
-            changes["tool_calls"] = ()
-        if changes:
-            message = replace(message, **changes)
+        if message.is_compaction and not options.include_compaction:
+            continue
+        thinking = message.thinking if options.include_thinking else None
+        calls = tuple(replace(call, output=options.shape_output(call.output)) for call in message.tool_calls if options.keeps_tool(call.name))
+        if thinking != message.thinking or calls != message.tool_calls:
+            message = replace(message, thinking=thinking, tool_calls=calls)
         if message.role == "assistant" and not (message.text or message.thinking or message.tool_calls):
             continue
         shaped.append(message)
@@ -210,12 +209,14 @@ class MessageExtractor:
                     messages.append(TextMessage("user", summary_text, timestamp, is_compaction=True))
                 rh = as_list(payload.get("replacement_history"))
                 if rh:
+                    seen = {(m.role, m.text) for m in messages}
                     for item in rh:
                         item_obj = as_object(item)
                         if item_obj is None or item_obj.get("type") != "message":
                             continue
                         msg = self._extract_codex_message(item_obj, timestamp)
-                        if msg:
+                        # The replacement history repeats messages already in the file.
+                        if msg and (msg.role, msg.text) not in seen:
                             messages.append(msg)
                 continue
             payload = as_object(record.get("payload"))
@@ -236,7 +237,8 @@ class MessageExtractor:
                 pending_calls.append(self._codex_call(payload, ptype))
                 continue
             if ptype in ("function_call_output", "custom_tool_call_output"):
-                outputs[string_value(payload, "call_id") or ""] = (self._result_text(payload.get("output")), False)
+                output = self._result_text(payload.get("output"))
+                outputs[string_value(payload, "call_id") or ""] = (output, self._codex_failed(output))
                 continue
             if ptype != "message":
                 continue
@@ -254,6 +256,14 @@ class MessageExtractor:
         if pending_calls or pending_thinking:
             messages.append(TextMessage("assistant", "", session.timestamp, thinking="\n\n".join(pending_thinking) or None, tool_calls=tuple(pending_calls)))
         return self._with_outputs(messages, outputs)
+
+    # Codex has no error flag. Its shell tools report the exit code in the first lines of the output.
+    _CODEX_EXIT_RE = re.compile(r"^(?:Exit code:|Process exited with code) (-?\d+)\s*$", re.MULTILINE)
+
+    @classmethod
+    def _codex_failed(cls, output: str) -> bool:
+        match = cls._CODEX_EXIT_RE.search(output[:400])
+        return match is not None and int(match.group(1)) != 0
 
     @staticmethod
     def _codex_call(payload: JsonObject, kind: str) -> ToolCall:
@@ -280,17 +290,23 @@ class MessageExtractor:
         outputs: dict[str, tuple[str, bool]] = {}
         current_provider: str | None = None
         current_model: str | None = None
-        for record in session.records:
+        for record in self._active_branch(session.records):
             rtype = record.get("type")
             if rtype == "model_change":
                 current_provider = string_value(record, "provider") or current_provider
                 current_model = string_value(record, "modelId") or current_model
                 continue
-            if rtype == "compaction":
+            if rtype in ("compaction", "branch_summary"):
                 summary = string_value(record, "summary") or ""
                 timestamp = string_value(record, "timestamp") or session.timestamp
                 if summary:
                     messages.append(TextMessage("user", summary, timestamp, is_compaction=True))
+                continue
+            if rtype == "custom_message":
+                # Text that an extension added to the model's context.
+                text = self._content_text(record.get("content"))
+                if text:
+                    messages.append(TextMessage("user", text, string_value(record, "timestamp") or session.timestamp, is_contextual=True))
                 continue
             if rtype != "message":
                 continue
@@ -302,11 +318,18 @@ class MessageExtractor:
             if role == "toolResult":
                 outputs[string_value(message, "toolCallId") or ""] = (self._result_text(content), bool(message.get("isError")))
                 continue
+            if role == "bashExecution":
+                # A command the person ran with ``!``. Pi sends it to the model in this form.
+                if message.get("excludeFromContext") is not True:
+                    ran = f"Ran `{string_value(message, 'command') or ''}`\n```\n{string_value(message, 'output') or '(no output)'}\n```"
+                    messages.append(TextMessage("user", ran, string_value(record, "timestamp") or session.timestamp))
+                continue
             if role not in {"user", "assistant", "system"}:
                 continue
             text = self._content_text(content)
             tool_calls = self._block_tool_calls(content, ("toolCall",))
-            if not text and not tool_calls:
+            thinking = self._block_thinking(content)
+            if not text and not tool_calls and not thinking:
                 continue
             timestamp = string_value(record, "timestamp") or string_value(message, "timestamp") or session.timestamp
             mapped_role = self._ROLE_MAP.get(role, role)
@@ -318,7 +341,7 @@ class MessageExtractor:
                     model=string_value(message, "model") or current_model,
                     provider=string_value(message, "provider") or current_provider,
                     api=string_value(message, "api"),
-                    thinking=self._block_thinking(content),
+                    thinking=thinking,
                     tool_calls=tool_calls,
                 )
             )
@@ -343,7 +366,7 @@ class MessageExtractor:
         outputs: dict[str, tuple[str, bool]] = {}
         current_provider: str | None = None
         current_model: str | None = None
-        for record in self._omp_active_branch(session.records):
+        for record in self._active_branch(session.records):
             rtype = record.get("type")
             timestamp = string_value(record, "timestamp") or session.timestamp
             if rtype == "model_change":
@@ -405,11 +428,13 @@ class MessageExtractor:
     _OMP_USER_PROMPT_TYPES = ("skill-prompt", "collab-prompt")
 
     @staticmethod
-    def _omp_active_branch(records: list[JsonObject]) -> list[JsonObject]:
-        """The entries on an OMP session's active branch, root first.
+    def _active_branch(records: list[JsonObject]) -> list[JsonObject]:
+        """The entries on the active branch of a Pi or OMP session, root first.
+
+        A rewind or a fork leaves the abandoned branch in the same file.
 
         Follows omp's ``resolveSessionLeafId``: the leaf is the last entry, unless that entry is
-        a ``model_usage`` record whose ``activeLeafId`` names another one; ``null`` there means
+        an OMP ``model_usage`` record whose ``activeLeafId`` names another one; ``null`` there means
         the session was cleared, so nothing is on the branch. A leaf that is not in the file
         falls back to the newest entry that selects itself. Files without entry ids predate the
         tree format and are read in file order.
@@ -430,17 +455,20 @@ class MessageExtractor:
             return []
         if not isinstance(leaf, str) or leaf not in by_id:
             leaf = next((entry["id"] for entry in reversed(entries) if isinstance(entry.get("id"), str) and leaf_of(entry) == entry["id"]), None)
+        # Both apps append only, so a parent is always earlier in the file. A crash can lose the parent's
+        # line, and a short id can repeat: take the nearest earlier entry with the id, or else the line above.
+        positions: dict[str, list[int]] = {}
+        for index, entry in enumerate(entries):
+            if isinstance(entry.get("id"), str):
+                positions.setdefault(str(entry["id"]), []).append(index)
         branch: list[JsonObject] = []
-        visited: set[str] = set()
-        current = by_id.get(leaf) if isinstance(leaf, str) else None
-        while current is not None:
-            entry_id = str(current.get("id"))
-            if entry_id in visited:  # a parent cycle would otherwise loop forever
+        index = positions[leaf][-1] if isinstance(leaf, str) and leaf in positions else -1
+        while index >= 0:
+            branch.append(entries[index])
+            parent = entries[index].get("parentId")
+            if not isinstance(parent, str):
                 break
-            visited.add(entry_id)
-            branch.append(current)
-            parent = current.get("parentId")
-            current = by_id.get(parent) if isinstance(parent, str) else None
+            index = max((at for at in positions.get(parent, ()) if at < index), default=index - 1)
         branch.reverse()
         return branch
 
@@ -571,7 +599,8 @@ class MessageExtractor:
                 extracted.append(TextMessage("user", text, timestamp, is_compaction=True))
                 continue
             tool_calls = self._opencode_tool_calls(parts)
-            if not text and not tool_calls:
+            thinking = self._block_thinking(parts, ("reasoning",))
+            if not text and not tool_calls and not thinking:
                 continue
             extracted.append(
                 TextMessage(
@@ -580,7 +609,7 @@ class MessageExtractor:
                     timestamp,
                     model=string_value(info, "modelID") or self._nested_model_value(info, "modelID"),
                     provider=string_value(info, "providerID") or self._nested_model_value(info, "providerID"),
-                    thinking=self._block_thinking(parts, ("reasoning",)),
+                    thinking=thinking,
                     tool_calls=tool_calls,
                 )
             )
@@ -599,7 +628,8 @@ class MessageExtractor:
         parts = as_list(message.get("content")) or []
         text = string_value(message, "text") or self._opencode_parts_text(parts)
         tool_calls = self._opencode_tool_calls(parts)
-        if not text and not tool_calls:
+        thinking = self._block_thinking(parts, ("reasoning",))
+        if not text and not tool_calls and not thinking:
             return []
         model = as_object(message.get("model")) or {}
         return [
@@ -609,7 +639,7 @@ class MessageExtractor:
                 timestamp,
                 model=string_value(model, "modelID") or string_value(model, "id"),
                 provider=string_value(model, "providerID"),
-                thinking=self._block_thinking(parts, ("reasoning",)),
+                thinking=thinking,
                 tool_calls=tool_calls,
             )
         ]
@@ -634,7 +664,8 @@ class MessageExtractor:
                         text for text in (as_str(as_object(item).get("text")) if isinstance(item, dict) else as_str(item) for item in content) if text
                     )
             if is_error := state.get("status") == "error":
-                output = output if output is not None else state.get("error")
+                error = state.get("error")
+                output = output or (string_value(error, "message") if isinstance(error, dict) else error)
             call_id = str(obj.get("callID") or obj.get("id") or "")
             name = str(obj.get("tool") or obj.get("name") or "")
             if not call_id and not name:
@@ -703,14 +734,15 @@ class MessageExtractor:
         for record in session.records:
             for block in as_list((as_object(record.get("message")) or {}).get("content")) or []:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    outputs[str(block.get("tool_use_id") or "")] = (self._result_text(block.get("content")), block.get("is_error") is True)
+                    outputs[str(block.get("tool_use_id") or "")] = (self._claude_output(session, block), block.get("is_error") is True)
         last_message_id: str | None = None
         for record in self._claude_branch(session.records):
             rtype = record.get("type")
             if rtype == "system" and record.get("subtype") == "compact_boundary":
                 summary = string_value(record, "content") or ""
                 timestamp = string_value(record, "timestamp") or session.timestamp
-                if summary:
+                # Current versions put a fixed label here, and the summary in the next record.
+                if summary and summary != "Conversation compacted":
                     messages.append(TextMessage("user", summary, timestamp, is_compaction=True))
                 continue
             if rtype not in ("user", "assistant"):
@@ -747,8 +779,26 @@ class MessageExtractor:
                 )
                 continue
             last_message_id = message_id if role == "assistant" else None
-            messages.append(TextMessage(role, text, timestamp, model=model, thinking=thinking, tool_calls=tool_calls))
+            # isMeta: text that Claude Code added for the model, not something the person typed.
+            contextual = role == "user" and (record.get("isMeta") is True or self._is_contextual(text))
+            messages.append(TextMessage(role, text, timestamp, model=model, is_contextual=contextual, thinking=thinking, tool_calls=tool_calls))
         return self._with_outputs(messages, outputs)
+
+    @classmethod
+    def _claude_output(cls, session: NativeSession, block: JsonObject) -> str:
+        """A tool result's text. Claude Code moves large outputs to ``<session>/tool-results/`` and leaves
+        a preview with the file's path. Only that folder is read, whatever path the preview names."""
+        text = cls._result_text(block.get("content"))
+        if not text.startswith("<persisted-output>"):
+            return text
+        match = re.search(r"Full output saved to: (.+)", text)
+        if match is None:
+            return text
+        name = re.split(r"[\\/]", match.group(1).strip())[-1]
+        try:
+            return (session.path.with_suffix("") / "tool-results" / name).read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            return text
 
     @_shaped
     def from_devin(self, session: NativeSession) -> list[TextMessage]:
@@ -766,7 +816,12 @@ class MessageExtractor:
             source = string_value(step_obj, "source") or ""
             timestamp = string_value(step_obj, "timestamp") or session.timestamp
             message = step_obj.get("message")
-            if source == "system":
+            flags = as_object(step_obj.get("extra")) or {}
+            if flags.get("compaction") is True or flags.get("is_contextual") is True:
+                text = self._devin_message_text(message)
+                if text:
+                    messages.append(TextMessage("user", text, timestamp, is_compaction=flags.get("compaction") is True, is_contextual=flags.get("is_contextual") is True))
+            elif source == "system":
                 text = self._devin_message_text(message)
                 if not text:
                     continue
@@ -781,7 +836,7 @@ class MessageExtractor:
                 text = self._devin_message_text(message)
                 tool_calls = self._devin_tool_calls(step_obj)
                 thinking = string_value(step_obj, "reasoning_content") or None
-                if not text and not tool_calls:
+                if not text and not tool_calls and not thinking:
                     continue
                 extra = as_object(step_obj.get("extra")) or {}
                 gen_model = string_value(extra, "generation_model") or model_name
@@ -802,7 +857,8 @@ class MessageExtractor:
 
     @classmethod
     def _devin_outputs(cls, steps: list[object]) -> dict[str, tuple[str, bool]]:
-        """Observations hold results keyed by ``source_call_id``. Devin reports no error flag."""
+        """Observations hold results keyed by ``source_call_id``. Only sessions read from the
+        database have an error flag."""
         outputs: dict[str, tuple[str, bool]] = {}
         for step in steps:
             step_obj = as_object(step)
@@ -811,7 +867,7 @@ class MessageExtractor:
                 obj = as_object(result)
                 if obj is None:
                     continue
-                outputs[str(obj.get("source_call_id") or "")] = (cls._result_text(obj.get("content")), False)
+                outputs[str(obj.get("source_call_id") or "")] = (cls._result_text(obj.get("content")), obj.get("is_error") is True)
         return outputs
 
     _DEVIN_CONTEXTUAL_MARKERS: tuple[str, ...] = (
@@ -848,6 +904,11 @@ class MessageExtractor:
         outputs: dict[str, tuple[str, bool]] = {}
         for record in session.records:
             rtype = record.get("type")
+            if rtype == "compaction_state":
+                summary = string_value(record, "summaryText")
+                if summary:
+                    messages.append(TextMessage("user", summary, string_value(record, "timestamp") or session.timestamp, is_compaction=True))
+                continue
             if rtype != "message":
                 continue
             msg = as_object(record.get("message"))
@@ -858,21 +919,32 @@ class MessageExtractor:
             content = msg.get("content")
             for block in as_list(content) or []:
                 if isinstance(block, dict) and block.get("type") == "tool_result":
-                    outputs[str(block.get("tool_use_id") or "")] = (self._result_text(block.get("content")), block.get("is_error") is True)
+                    output = self._result_text(block.get("content"))
+                    outputs[str(block.get("tool_use_id") or "")] = (output, self._factory_failed(block, output))
             text = sequence_to_text(content) if isinstance(content, list) else (string_value(msg, "content") or "")
             tool_calls = self._block_tool_calls(content) if role == "assistant" else ()
-            if not text and not tool_calls:
+            thinking = self._block_thinking(content) if role == "assistant" else None
+            if not text and not tool_calls and not thinking:
                 continue
             if role == "user":
-                contextual = self._is_contextual(text)
+                # llm_only: a note Factory adds for the model and does not show to the person.
+                contextual = msg.get("visibility") == "llm_only" or self._is_contextual(text)
                 messages.append(TextMessage("user", text, timestamp, is_contextual=contextual))
             elif role == "assistant":
                 messages.append(
-                    TextMessage("assistant", text, timestamp, provider="factory", thinking=self._block_thinking(content), tool_calls=tool_calls)
+                    TextMessage("assistant", text, timestamp, provider="factory", thinking=thinking, tool_calls=tool_calls)
                 )
             elif role == "system":
                 messages.append(TextMessage("user", text, timestamp, is_contextual=True))
         return self._with_outputs(messages, outputs)
+
+    @staticmethod
+    def _factory_failed(block: JsonObject, output: str) -> bool:
+        """Factory stores no error flag. A failed tool's output starts with ``Error:`` or ends with its exit code."""
+        flag = block.get("is_error")
+        if isinstance(flag, bool):
+            return flag
+        return output.startswith("Error:") or re.search(r"\[Process exited with code -?[1-9]\d*\]\s*$", output[-200:]) is not None
 
     @staticmethod
     def _first_path_in(buf: bytes, depth: int = 0) -> str:
@@ -958,9 +1030,13 @@ class MessageExtractor:
         call_id = f"windsurf-step-{index}"
         if variant == VARIANT_RUN_COMMAND:
             command_id = read_string_field(data, 13) or ""
-            output = read_string_field(data, 24)
+            # combined_output (21) is the clean text. raw_debug_output (24) keeps terminal escape codes.
+            combined = next((v for fno, wtype, _off, v in iter_fields(data) if fno == 21 and wtype == 2 and isinstance(v, (bytes, bytearray))), None)
+            output = read_string_field(combined, 1) if combined is not None else None
             if output is None and command_id:
                 output = command_outputs.get(command_id)
+            if output is None:
+                output = read_string_field(data, 24)
             return ToolCall(
                 id=command_id or call_id,
                 name="run_command",
@@ -1026,7 +1102,6 @@ class MessageExtractor:
             VARIANT_USER_INPUT,
             VARIANT_PLANNER_RESPONSE,
             VARIANT_CHECKPOINT,
-            VARIANT_CONTEXT_INJECTION,
             VARIANT_RUN_COMMAND,
             VARIANT_COMMAND_RESULT,
             VARIANT_GREP,
@@ -1094,17 +1169,6 @@ class MessageExtractor:
                 summary = cp.get("session_summary") or cp.get("user_intent") or ""
                 if summary:
                     messages.append(TextMessage("user", summary, timestamp, is_compaction=True))
-            elif vf == VARIANT_CONTEXT_INJECTION:
-                text = read_string_field(vdata, 1) or ""
-                if not text:
-                    for sfno, swt, _off, sval in iter_fields(vdata):
-                        if sfno == 5 and swt == 2 and isinstance(sval, (bytes, bytearray)):
-                            inner = read_string_field(sval, 1)
-                            if inner:
-                                text = inner
-                            break
-                if text:
-                    messages.append(TextMessage("user", text, timestamp, is_contextual=True))
         return messages
 
     @staticmethod
@@ -1223,7 +1287,9 @@ class MessageExtractor:
             params = as_object(record.get("params")) or {}
             update = as_object(params.get("update")) or {}
             utype = string_value(update, "sessionUpdate") or ""
-            timestamp = str(record.get("timestamp") or "") or session.timestamp
+            # Grok Build writes Unix seconds here.
+            at = record.get("timestamp")
+            timestamp = epoch_ms_to_iso(int(at * 1000)) if isinstance(at, (int, float)) else str(at or "") or session.timestamp
 
             if utype == "tool_call":
                 call_id = string_value(update, "toolCallId") or ""
@@ -1295,85 +1361,76 @@ class MessageExtractor:
             text_parts = [p for p in parts if isinstance(p, dict) and p.get("kind") == "text"]
             text = "\n\n".join(str(p.get("text") or "") for p in text_parts if p.get("text"))
             tool_calls = self._freebuff_tool_calls(parts) if role == "assistant" else ()
-            if not text and not tool_calls:
+            reasoning = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("kind") == "reasoning" and p.get("text")]
+            if not text and not tool_calls and not reasoning:
                 continue
             ts = record.get("ts")
             timestamp = epoch_ms_to_iso(int(ts)) if isinstance(ts, (int, float)) and ts else session.timestamp
             if role == "assistant":
                 # Reasoning parts are separate thoughts (each has its own id), so they are joined, not merged.
-                reasoning_parts = [p for p in parts if isinstance(p, dict) and p.get("kind") == "reasoning"]
-                thinking = "\n\n".join(str(p.get("text") or "") for p in reasoning_parts if p.get("text")) or None
+                thinking = "\n\n".join(reasoning) or None
                 messages.append(TextMessage("assistant", text, timestamp, provider="freebuff", thinking=thinking, tool_calls=tool_calls))
-            else:
+            elif text:
                 contextual = self._is_contextual(text)
                 messages.append(TextMessage("user", text, timestamp, is_contextual=contextual))
         return messages
 
     @_shaped
     def from_antigravity(self, session: NativeSession) -> list[TextMessage]:
-        """Extract text history from a Google Antigravity transcript.
+        """Extract the conversation from a Google Antigravity transcript, one JSONL row per step.
 
-        Antigravity writes one JSONL row per step. Useful text sits in two row types:
-
-        - ``type=USER_INPUT`` (``source=USER_EXPLICIT``): the human turn. The
-          ``content`` is already plain text, usually wrapped in a ``<USER_REQUEST>``
-          tag for the planner.
-        - ``type=PLANNER_RESPONSE`` (``source=MODEL``): an assistant reply with
-          ``content`` (text) and ``thinking`` (reasoning). ``status=ERROR`` rows are
-          skipped because they are empty retry stubs.
-
-        Other ``type`` values (``GENERIC``, ``ERROR_MESSAGE``, ``CHECKPOINT``) are
-        tool activity or control markers and are skipped under the text-history
-        contract, except for ``CHECKPOINT`` rows that begin with ``# Resuming from a
-        compaction`` which are emitted as compaction summary messages.
+        - ``USER_INPUT``: the human turn, usually wrapped in a ``<USER_REQUEST>`` tag.
+        - ``PLANNER_RESPONSE``: an assistant step with ``content``, ``thinking`` and ``tool_calls``
+          (``name``, ``args``). Steps with ``status=ERROR`` are failed attempts that Antigravity
+          retried, and their tool calls did not run, so they are skipped.
+        - Other rows with ``source=MODEL`` are tool results. They follow their planner step in the
+          order of its calls. A result can have two rows with one ``step_index``: running, then done.
+        - ``CHECKPOINT`` rows are compaction summaries when they say so.
         """
         messages: list[TextMessage] = []
+        outputs: dict[str, tuple[str, bool]] = {}
+        waiting: list[str] = []
+        answered: dict[object, str] = {}
         model = ""
         for record in session.records:
-            if not isinstance(record, dict):
-                continue
             rtype = str(record.get("type") or "")
             status = str(record.get("status") or "")
             created = str(record.get("created_at") or session.timestamp)
             content = str(record.get("content") or "")
+            step = record.get("step_index")
             if rtype == "USER_INPUT":
-                if not content:
-                    continue
-                stripped = _antigravity_unwrap_user_request(content)
-                messages.append(TextMessage(
-                    "user",
-                    stripped,
-                    created,
-                    is_contextual=self._is_contextual(stripped),
-                ))
+                waiting.clear()
+                if content:
+                    text = _antigravity_unwrap_user_request(content)
+                    messages.append(TextMessage("user", text, created, is_contextual=self._is_contextual(text)))
             elif rtype == "PLANNER_RESPONSE":
                 if status == "ERROR":
                     continue
-                if not content and not record.get("thinking"):
-                    continue
-                m = str(record.get("model") or "") or model
-                if m:
-                    model = m
+                calls: list[ToolCall] = []
+                for number, item in enumerate(as_list(record.get("tool_calls")) or []):
+                    call = as_object(item)
+                    if call is not None:
+                        calls.append(ToolCall(id=f"antigravity-{step}-{number}", name=str(call.get("name") or ""), arguments=as_object(call.get("args")) or {}))
                 thinking = str(record.get("thinking") or "") or None
-                messages.append(TextMessage(
-                    "assistant",
-                    content,
-                    created,
-                    model=m or None,
-                    provider="google",
-                    api="gemini",
-                    thinking=thinking,
-                ))
-            elif rtype == "CHECKPOINT" and status == "DONE":
-                # A compaction checkpoint - its content starts with "# Resuming from a compaction".
-                if content.lstrip().startswith("# Resuming from a compaction"):
-                    messages.append(TextMessage(
-                        "system",
-                        content,
-                        created,
-                        is_compaction=True,
-                    ))
-        return messages
+                if not content and not thinking and not calls:
+                    continue
+                waiting = [call.id for call in calls]
+                model = str(record.get("model") or "") or model
+                messages.append(TextMessage("assistant", content, created, model=model or None, provider="google", api="gemini", thinking=thinking, tool_calls=tuple(calls)))
+            elif rtype == "CHECKPOINT":
+                if status == "DONE" and content.lstrip().startswith("# Resuming from a compaction"):
+                    messages.append(TextMessage("user", content, created, is_compaction=True))
+            elif record.get("source") == "MODEL":
+                call_id = answered.get(step) if step is not None else None
+                if call_id is None:
+                    if not waiting:
+                        continue
+                    call_id = waiting.pop(0)
+                    answered[step] = call_id
+                exit_code = record.get("exit_code")
+                failed = status == "ERROR" or (isinstance(exit_code, int) and exit_code != 0)
+                outputs[call_id] = (content or str(record.get("error") or ""), failed)
+        return self._with_outputs(messages, outputs)
 
     def from_session(self, session: NativeSession) -> list[TextMessage]:
         """Extract text history from a session of any provider, dispatching on its provider."""
@@ -1397,25 +1454,42 @@ class MessageExtractor:
 
     @_shaped
     def from_t3(self, session: NativeSession) -> list[TextMessage]:
-        """Extract text history from a T3 Code thread.
+        """Extract the conversation of a T3 Code thread: messages, reasoning, and tool calls.
 
-        T3 stores one row per message with role, text and an ISO timestamp. Only
-        user and assistant rows carry the conversation. The thread's model selection
-        rides on every record, so assistant messages keep their provider and model.
+        The thread's model selection rides on every record, so assistant messages keep their
+        provider and model. T3 deletes the reasoning and tool items of threads idle for a month,
+        so older threads have text only.
         """
         messages: list[TextMessage] = []
+        thinking: list[str] = []
         for record in session.records:
-            role = str(record.get("role") or "")
+            timestamp = str(record.get("created_at") or session.timestamp)
+            provider = str(record.get("instance_id") or "") or None
+            model = str(record.get("model") or "") or None
             text = str(record.get("text") or "")
+            role = str(record.get("role") or "")
+            if role == "reasoning":
+                if text:
+                    thinking.append(text)
+                continue
+            if role == "tool":
+                call = ToolCall(
+                    id=str(record.get("call_id") or ""),
+                    name=str(record.get("name") or "tool"),
+                    arguments=as_object(record.get("arguments")) or {},
+                    output=as_str(record.get("output")),
+                    is_error=record.get("is_error") is True,
+                )
+                messages.append(TextMessage("assistant", "", timestamp, model=model, provider=provider, thinking="\n\n".join(thinking) or None, tool_calls=(call,)))
+                thinking.clear()
+                continue
             if role not in ("user", "assistant") or not text:
                 continue
-            timestamp = str(record.get("created_at") or session.timestamp)
             if role == "assistant":
-                provider = str(record.get("instance_id") or "") or None
-                model = str(record.get("model") or "") or None
-                messages.append(TextMessage("assistant", text, timestamp, model=model, provider=provider))
+                messages.append(TextMessage("assistant", text, timestamp, model=model, provider=provider, thinking="\n\n".join(thinking) or None))
             else:
                 messages.append(TextMessage("user", text, timestamp, is_contextual=self._is_contextual(text)))
+            thinking.clear()
         return messages
 
     @staticmethod
@@ -1593,7 +1667,11 @@ class PiRecordBuilder:
             content: list[JsonObject] = []
             if message.thinking:
                 # Same block shape Pi writes for its own reasoning (thinking + thinkingSignature).
-                content.append({"type": "thinking", "thinking": message.thinking, "thinkingSignature": "reasoning_content"})
+                # That value names the field of OpenAI-style APIs. Other APIs would send it as a real signature.
+                block: JsonObject = {"type": "thinking", "thinking": message.thinking}
+                if message.api in (None, "openai-completions"):
+                    block["thinkingSignature"] = "reasoning_content"
+                content.append(block)
             if message.text:
                 content.append({"type": "text", "text": message.text})
             # Pi's own shape for a tool invocation inside an assistant message.
@@ -1941,6 +2019,7 @@ class CommandCodeRecordBuilder:
                             "type": "tool_result",
                             "tool_use_id": call.id,
                             "content": [{"type": "text", "text": call.output if call.output is not None else "(no output recorded)"}],
+                            **({"is_error": True} if call.is_error else {}),
                         }
                         for call in message.tool_calls
                     ]
@@ -2056,6 +2135,12 @@ class CodexRecordBuilder:
 
 
 class OpenCodeExportBuilder:
+    """One export file that both OpenCode 1.x (``opencode import``) and 2.x (``opencode session import``) load.
+
+    1.x reads ``info`` and ``parts`` on each message. 2.x reads ``type``, ``text`` and ``content`` on the
+    message itself. Each importer ignores the fields of the other, so every message carries both.
+    """
+
     def build(self, session_id: str, cwd: str, timestamp: str, messages: list[TextMessage]) -> list[JsonObject]:
         created = iso_to_epoch_ms(timestamp)
         title = self._title(messages)
@@ -2065,6 +2150,9 @@ class OpenCodeExportBuilder:
                 "slug": opencode_slug(title),
                 "projectID": "global",
                 "directory": cwd,
+                "location": {"directory": cwd},
+                "cost": 0,
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
                 "title": title,
                 "version": "session-export",
                 "time": {
@@ -2079,13 +2167,14 @@ class OpenCodeExportBuilder:
     def _messages(self, session_id: str, cwd: str, messages: list[TextMessage]) -> list[JsonObject]:
         exported: list[JsonObject] = []
         parent_id = ""
+        next_id = OpenCodeIdSequence().next
         for index, message in enumerate(messages):
             if message.is_contextual:
                 continue
             created = iso_to_epoch_ms(message.timestamp)
-            message_id = opencode_id("msg", message.timestamp)
+            message_id = next_id("msg", message.timestamp)
             if message.is_compaction:
-                compaction_part_id = opencode_id("prt", message.timestamp)
+                compaction_part_id = next_id("prt", message.timestamp)
                 exported.append(
                     {
                         "info": {
@@ -2107,8 +2196,8 @@ class OpenCodeExportBuilder:
                         ],
                     }
                 )
-                summary_msg_id = opencode_id("msg", message.timestamp)
-                summary_part_id = opencode_id("prt", message.timestamp)
+                summary_msg_id = next_id("msg", message.timestamp)
+                summary_part_id = next_id("prt", message.timestamp)
                 exported.append(
                     {
                         "info": {
@@ -2140,13 +2229,13 @@ class OpenCodeExportBuilder:
                 )
                 parent_id = summary_msg_id
                 continue
-            part_id = opencode_id("prt", message.timestamp)
+            part_id = next_id("prt", message.timestamp)
             info = self._message_info(session_id, message_id, parent_id, cwd, message, created)
             parts: list[JsonObject] = []
             if message.thinking:
                 parts.append(
                     {
-                        "id": opencode_id("prt", message.timestamp),
+                        "id": next_id("prt", message.timestamp),
                         "sessionID": session_id,
                         "messageID": message_id,
                         "type": "reasoning",
@@ -2166,19 +2255,59 @@ class OpenCodeExportBuilder:
                     }
                 )
             for call in message.tool_calls:
-                parts.append(self._tool_part(session_id, message_id, call, created))
+                parts.append(self._tool_part(session_id, message_id, call, created, next_id("prt", message.timestamp)))
             exported.append({"info": info, "parts": parts})
             if message.role == "user" or index == 0:
                 parent_id = message_id
-        return exported
+        return [{**message, **self._v2_fields(message)} for message in exported]
+
+    @classmethod
+    def _v2_fields(cls, message: JsonObject) -> JsonObject:
+        """The OpenCode 2.x form of a 1.x message (packages/schema/src/session-message.ts)."""
+        info = as_object(message.get("info")) or {}
+        parts = [part for item in as_list(message.get("parts")) or [] if (part := as_object(item)) is not None]
+        time = as_object(info.get("time")) or {}
+        base: JsonObject = {"id": info["id"], "time": time}
+        text = "\n".join(str(part["text"]) for part in parts if part.get("type") == "text")
+        if any(part.get("type") == "compaction" for part in parts):
+            # 1.x stores a compaction as this request plus a summary reply. 2.x has one message,
+            # built from the reply below, so the request becomes an inert marker.
+            return {**base, "type": "idle", "outcome": "succeeded"}
+        if info.get("summary") is True:
+            return {**base, "type": "compaction", "status": "completed", "reason": "auto", "summary": text}
+        if info.get("role") == "user":
+            return {**base, "type": "user", "text": text}
+        content: list[JsonObject] = []
+        for part in parts:
+            if part.get("type") == "tool":
+                content.append(cls._v2_tool(part, time))
+            else:
+                content.append({"type": part["type"], "text": part["text"]})
+        return {
+            **base,
+            "type": "assistant",
+            "agent": "build",
+            "model": {"id": info["modelID"], "providerID": info["providerID"]},
+            "content": content,
+        }
 
     @staticmethod
-    def _tool_part(session_id: str, message_id: str, call: ToolCall, created: int) -> JsonObject:
+    def _v2_tool(part: JsonObject, time: JsonObject) -> JsonObject:
+        old = as_object(part.get("state")) or {}
+        state: JsonObject = {"status": old["status"], "input": old["input"]}
+        if old["status"] == "error":
+            state["error"] = {"type": "unknown", "message": old["error"]}
+        else:
+            state["content"] = [{"type": "text", "text": old["output"]}]
+        return {"type": "tool", "id": part["callID"], "name": part["tool"], "state": state, "time": time}
+
+    @staticmethod
+    def _tool_part(session_id: str, message_id: str, call: ToolCall, created: int, part_id: str) -> JsonObject:
         """OpenCode ``tool`` part. A call with no recorded output is marked completed with a placeholder,
         so the session does not show it as still running."""
         span = {"start": created, "end": created}
         base: JsonObject = {
-            "id": opencode_id("prt", epoch_ms_to_iso(created)),
+            "id": part_id,
             "sessionID": session_id,
             "messageID": message_id,
             "type": "tool",
@@ -2289,8 +2418,8 @@ class ClaudeRecordBuilder:
             if message.role == "assistant":
                 blocks: list[JsonObject] = []
                 if message.thinking:
-                    # Claude Code removes thinking blocks before it sends a request (see ANt in the
-                    # bundle), so an unsigned block is kept for display and never sent back.
+                    # Imported thinking has no signature. When the API rejects such a block, Claude Code
+                    # removes the thinking blocks from the request and tries again.
                     blocks.append({"type": "thinking", "thinking": message.thinking, "signature": ""})
                 if message.text:
                     blocks.append({"type": "text", "text": message.text})
@@ -2308,7 +2437,7 @@ class ClaudeRecordBuilder:
                 "type": message.role if message.role in ("user", "assistant") else "user",
                 "message": msg_obj,
                 "uuid": entry_uuid,
-                "parentUuid": None if message.is_compaction else parent_uuid,
+                "parentUuid": parent_uuid,
                 "isCompactSummary": True if message.is_compaction else None,
                 "isSidechain": False,
                 "userType": "external",
@@ -2610,8 +2739,20 @@ class AntigravityRecordBuilder:
                 }
                 if message.thinking:
                     row["thinking"] = message.thinking
+                if message.tool_calls:
+                    row["tool_calls"] = [{"name": call.name, "args": call.arguments} for call in message.tool_calls]
                 records.append(row)
                 step_index += 1
+                for call in message.tool_calls:
+                    records.append({
+                        "step_index": step_index,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "status": "ERROR" if call.is_error else "DONE",
+                        "created_at": created,
+                        "content": call.output if call.output is not None else "(no output recorded)",
+                    })
+                    step_index += 1
             elif message.is_compaction:
                 records.append({
                     "step_index": step_index,
@@ -2619,7 +2760,7 @@ class AntigravityRecordBuilder:
                     "type": "CHECKPOINT",
                     "status": "DONE",
                     "created_at": created,
-                    "content": message.text if message.text.lstrip().startswith("#") else f"# Resuming from a compaction\n\n{message.text}",
+                    "content": message.text if message.text.lstrip().startswith("# Resuming from a compaction") else f"# Resuming from a compaction\n\n{message.text}",
                 })
                 step_index += 1
 
@@ -3167,7 +3308,11 @@ class DevinRecordBuilder:
                     ]
                     step["observation"] = {
                         "results": [
-                            {"source_call_id": call.id, "content": call.output if call.output is not None else "(no output recorded)"}
+                            {
+                                "source_call_id": call.id,
+                                "content": call.output if call.output is not None else "(no output recorded)",
+                                **({"is_error": True} if call.is_error else {}),
+                            }
                             for call in message.tool_calls
                         ]
                     }
@@ -3492,16 +3637,38 @@ class FactoryRecordBuilder:
             "id": session_id,
             "title": "Imported Session",
             "owner": "session-export",
+            "version": 2,
         }
         if cwd:
             header["cwd"] = cwd
         if timestamp:
             header["timestamp"] = timestamp
         records: list[JsonObject] = [header]
+        written: list[str] = []
+
+        def add(role: str, stamp: str, content: list[JsonObject]) -> None:
+            record: JsonObject = {"type": "message", "id": str(uuid4()), "timestamp": stamp, "message": {"role": role, "content": content}}
+            if written:
+                record["parentId"] = written[-1]
+            written.append(str(record["id"]))
+            records.append(record)
+
         for message in messages:
             if message.is_contextual:
                 continue
             if message.is_compaction:
+                state: JsonObject = {
+                    "type": "compaction_state",
+                    "id": str(uuid4()),
+                    "timestamp": message.timestamp,
+                    "summaryText": message.text,
+                    "summaryTokens": len(message.text) // 4,
+                    "removedCount": len(written),
+                }
+                if written:
+                    # The anchor is the last message that the summary replaces.
+                    state["anchorMessage"] = {"id": written[-1], "index": len(written) - 1}
+                records.append(state)
                 continue
             content: list[JsonObject] = []
             if message.thinking and message.role == "assistant":
@@ -3510,33 +3677,17 @@ class FactoryRecordBuilder:
             if message.text or not (message.tool_calls or message.thinking):
                 content.append({"type": "text", "text": message.text})
             content.extend({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments} for call in message.tool_calls)
-            records.append({
-                "type": "message",
-                "id": str(uuid4()),
-                "timestamp": message.timestamp,
-                "message": {
-                    "role": message.role,
-                    "content": content,
-                },
-            })
+            add(message.role, message.timestamp, content)
             if message.tool_calls:
-                records.append({
-                    "type": "message",
-                    "id": str(uuid4()),
-                    "timestamp": message.timestamp,
-                    "message": {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": call.id,
-                                "content": call.output if call.output is not None else "(no output recorded)",
-                                "is_error": call.is_error,
-                            }
-                            for call in message.tool_calls
-                        ],
-                    },
-                })
+                add("user", message.timestamp, [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": call.output if call.output is not None else "(no output recorded)",
+                        "is_error": call.is_error,
+                    }
+                    for call in message.tool_calls
+                ])
         return records
 
 
@@ -4019,7 +4170,7 @@ class WindsurfRecordBuilder:
             command = first("command") or json.dumps(args, ensure_ascii=False)
             variant = _encode_string_field(23, command) + _encode_string_field(13, call.id)
             if output is not None:
-                variant += _encode_string_field(24, output)
+                variant += _encode_message_field(21, _encode_string_field(1, output)) + _encode_string_field(24, output)
             variant += _encode_string_field(25, command)
             return _windsurf_step(STEP_TYPE_RUN_COMMAND, VARIANT_RUN_COMMAND, variant, metadata)
         if name in self._GREP:
@@ -6193,7 +6344,8 @@ class ToOmpConverter:
 class T3RecordBuilder:
     """EXPERIMENTAL. Build one T3 Code thread for the legacy V1 database (see ``T3Store.write``).
 
-    Keeps user and assistant text, in order. Compaction summaries become assistant messages,
+    T3 imports only messages from this database, so thinking, tool calls and outputs are written as text
+    inside the assistant message. Compaction summaries become assistant messages,
     and contextual messages are dropped, as in every other builder. T3 orders messages by
     ``created_at`` and then by message id, so timestamps are made strictly increasing.
     """
@@ -6204,11 +6356,25 @@ class T3RecordBuilder:
         self._provider = provider
         self._model = T3_PROVIDER_DRIVERS[provider]
 
+    @staticmethod
+    def _text(message: TextMessage) -> str:
+        parts = [f"<think>\n{message.thinking}\n</think>"] if message.thinking else []
+        if message.text:
+            parts.append(message.text)
+        for call in message.tool_calls:
+            output = call.output if call.output is not None else "(no output recorded)"
+            # The fence is longer than any run of backticks in the text, so it cannot close early.
+            fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", output)), default=0))
+            label = "Error" if call.is_error else "Output"
+            arguments = json.dumps(call.arguments, ensure_ascii=False)
+            parts.append(f"Tool call `{call.name}`: {arguments}\n\n{label}:\n{fence}\n{output}\n{fence}")
+        return "\n\n".join(parts)
+
     def build(self, session_id: str, cwd: str, timestamp: str, messages: list[TextMessage]) -> list[JsonObject]:
         kept = [
             message
             for message in messages
-            if not message.is_contextual and (message.role in ("user", "assistant") or message.is_compaction) and message.text.strip()
+            if not message.is_contextual and (message.role in ("user", "assistant") or message.is_compaction) and self._text(message).strip()
         ]
         base_ms = iso_to_epoch_ms(timestamp)
         rows: list[JsonObject] = []
@@ -6222,7 +6388,7 @@ class T3RecordBuilder:
             rows.append({
                 "message_id": str(uuid5(NAMESPACE_URL, f"unisessions:{session_id}:message:{ordinal}")),
                 "role": "user" if is_user else "assistant",
-                "text": message.text,
+                "text": self._text(message),
                 "created_at": epoch_ms_to_iso(ms),
             })
 

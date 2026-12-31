@@ -112,7 +112,7 @@ class WorkspaceUriHelpersTests(unittest.TestCase):
         self.assertEqual(decode_antigravity_workspace_uris(""), "")
 
     def test_encode_round_trip(self) -> None:
-        for cwd in (r"D:\StealthX\hypervisor", "/home/alice/work", r"C:\Users\win\.gemini"):
+        for cwd in (r"D:\work\project", "/home/alice/work", r"C:\Users\win\.gemini"):
             uri_json = encode_antigravity_workspace_uri(cwd)
             back = decode_antigravity_workspace_uris(uri_json)
             # Separator normalization: on round-trip the Windows path returns with forward slashes

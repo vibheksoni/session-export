@@ -1,3 +1,7 @@
+---
+description: "Where Claude Code, Codex, OpenCode, Pi, Antigravity, Devin, Windsurf and other agents store sessions, and how each format is read."
+---
+
 # Stores
 
 Store classes provide filesystem access to session files for each tool. All stores implement the `SessionStore` interface with `list`, `list_metadata`, `load`, and `load_path` methods. Stores cache `_session_paths()` and `_id_index` after the first call, making subsequent `load()` lookups O(1) instead of O(n) file scanning.
@@ -12,13 +16,21 @@ class SessionStore:
     def list_metadata(self, *, workers: int = 1) -> list[SessionSummary]: ...
     def load(self, session_id: str) -> NativeSession: ...
     def load_path(self, path: Path) -> NativeSession: ...
+    def invalidate_paths(self) -> None: ...
 ```
+
+Each concrete store is a subclass of `SessionStore`. `PiDcpStore` is the exception (see below).
 
 - `list()` returns full summaries including message counts. Uses `_safe_summary` which reads headers/counts without constructing a full `NativeSession`.
 - `list_metadata()` returns metadata-only summaries (message_count = -1). Faster when message counts are not needed.
 - `load()` finds a session by ID using the cached `_id_index` dict, then loads and parses the file.
 - `load_path()` loads a session directly from a file path, bypassing the ID index.
 - `workers > 1` parallelizes file scanning with `ThreadPoolExecutor`.
+- `invalidate_paths()` clears the cached file list and ID index. Use it after sessions are added or removed on disk.
+
+## Listing speed
+
+`list()` counts messages without parsing each line. For files over 1 MB the result (id, folder, time, and count, but no conversation text) is saved in `listing-v2.sqlite` in `%LOCALAPPDATA%\unisessions`, `$XDG_CACHE_HOME/unisessions` or `~/.cache/unisessions`. When a file has grown, only the new part is read. `UNISESSIONS_NO_CACHE=1` turns the saved results off.
 
 ## CodexStore
 
@@ -53,6 +65,7 @@ store = CodexStore(defaults.codex_home, session_dir=Path("/custom/sessions"))
 ```
 <home>/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl
 <home>/.codex/archived_sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl
+<home>/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl.zst   (older sessions, compressed by Codex)
 ```
 
 ## PiStore
@@ -100,24 +113,39 @@ store = OpenCodeStore(defaults.opencode_data_home, session_dir=Path("/custom/exp
 
 | Method | Description |
 |---|---|
-| `list(workers=1)` | Scan `session-export/` directory for `.json` files. Reads info + counts messages. |
-| `list_metadata(workers=1)` | Same as `list()` (metadata from JSON info block). |
-| `load(session_id)` | Find by filename stem matching session ID. |
-| `load_path(path)` | Load and parse an OpenCode export JSON file. |
+| `list(workers=1)` | Every session in the OpenCode databases, then export files in `session-export/`. |
+| `list_metadata(workers=1)` | Same as `list()`. |
+| `load(session_id)` | Read from the database, else from an export file, else through the `opencode session export` command. |
+| `load_path(path)` | Load an export JSON file, or a `<database>/<session-id>` path from `list()`. |
 | `destination_path(session_id)` | Compute target: `session-export/<id>.json`. |
 | `write(path, records, overwrite=False)` | Write JSON with indent=2. `records[0]` is the full export object. |
 
-OpenCode uses the official `opencode export` / `opencode import` JSON shape, not direct SQLite writes.
+### OpenCode Databases
+
+The CLI and the desktop app share one SQLite database, `opencode.db`, or `opencode-<channel>.db` for other release channels. UniSessions opens it read-only.
+
+- **1.x** keeps `session`, `message`, and `part` tables. They load as `{info, parts}` messages.
+- **2.x** keeps `session_v2`, `session_message`, and `session_part` tables. They load as flat messages with `type` and `content`.
+
+`OPENCODE_DB` selects one database, as it does in OpenCode. Passing `session_dir` turns database reading off.
+
+### Loading Exports in OpenCode
+
+UniSessions never writes to the database. Each export file carries both message shapes, so it loads in both versions:
+
+```sh
+opencode import <file>           # 1.x
+opencode session import <file>   # 2.x
+```
 
 ### Default Paths
 
 ```
+<opencode-data-home>/opencode*.db
 <opencode-data-home>/session-export/<session-id>.json
 ```
 
-Where `<opencode-data-home>` is `OPENCODE_GLOBAL_DATA_DIR` if set, `~/.local/share/opencode` on Windows (the layout OpenCode itself uses) with a fallback to `%APPDATA%/opencode` when that folder does not exist, `$XDG_DATA_HOME/opencode` on Linux, or `~/.local/share/opencode`.
-
-If no export JSON exists for a session (OpenCode keeps its data in SQLite), `load` runs the official `opencode session export <session-id>` command and caches the result in the session dir.
+Where `<opencode-data-home>` is `OPENCODE_GLOBAL_DATA_DIR` if set, `$XDG_DATA_HOME/opencode` if set, otherwise `~/.local/share/opencode`.
 
 ## ClaudeStore
 
@@ -153,6 +181,71 @@ C:\Projects\myproject  -->  C--Projects-myproject
 ```
 
 Where `<home>/.claude` is used unless `CLAUDE_CONFIG_DIR` is set.
+
+## DevinStore
+
+```python
+from session_sdk import DevinStore
+
+store = DevinStore(defaults.devin_home)
+# Or with a custom transcripts directory:
+store = DevinStore(defaults.devin_home, session_dir=Path("/custom/transcripts"))
+```
+
+| Method | Description |
+|---|---|
+| `list(workers=1)` | Every session in `cli/sessions.db`, then transcript files that are not in it. |
+| `list_metadata(workers=1)` | Same as `list()`. |
+| `load(session_id)` | Read from the database, else from a transcript file. |
+| `load_path(path)` | Load a transcript JSON file, or a `sessions.db/<session-id>` path from `list()`. |
+| `destination_path(session_id)` | Compute target: `cli/transcripts/<session-id>.json`. |
+| `write(path, records, overwrite=False)` | Write the transcript (`records[0]`) as indented JSON. |
+
+### Devin Format Handling
+
+The Devin CLI and Devin Desktop share `cli/sessions.db`. Devin Desktop is the renamed Windsurf app, and its new sessions are here, not in the Cascade files that `WindsurfStore` reads.
+
+Each session is a tree of messages. UniSessions follows the branch Devin resumes, and continues through compactions, so the full history is read with each summary marked. Context that Devin adds by itself is marked `is_contextual`. The database is opened read-only. Older versions wrote ATIF transcript files instead, and those still load.
+
+**Writing**: exports are ATIF transcript files. Current Devin versions list sessions from the database only, so an exported session is not expected to appear in Devin.
+
+### Default Paths
+
+```
+<devin-home>/cli/sessions.db
+<devin-home>/cli/transcripts/<session-id>.json
+```
+
+Where `<devin-home>` is `DEVIN_CONFIG_DIR` if set, otherwise `%APPDATA%\devin` on Windows or `$XDG_CONFIG_HOME/devin` (or `~/.config/devin`) elsewhere.
+
+## FactoryStore
+
+```python
+from session_sdk import FactoryStore
+
+store = FactoryStore(defaults.factory_home)
+# Or with a custom sessions directory:
+store = FactoryStore(defaults.factory_home, session_dir=Path("/custom/sessions"))
+```
+
+| Method | Description |
+|---|---|
+| `list(workers=1)` | Scan the sessions directory recursively for `.jsonl` transcripts. |
+| `list_metadata(workers=1)` | Same as `list()`. |
+| `load(session_id)` | Find by session ID. |
+| `load_path(path)` | Load one Factory JSONL transcript. |
+| `destination_path(session_id, cwd)` | Compute target: `sessions/<sanitized-cwd>/<session-id>.jsonl`. |
+| `write(path, records, overwrite=False)` | Write JSONL records. |
+
+Compaction summaries are read from and written to `compaction_state` records.
+
+### Default Paths
+
+```
+<home>/.factory/sessions/<sanitized-cwd>/<session-id>.jsonl
+```
+
+Where `<home>/.factory` is used unless `FACTORY_HOME_OVERRIDE` is set.
 
 ## PiDcpStore
 
@@ -221,7 +314,7 @@ store = WindsurfStore(defaults.windsurf_home, session_dir=Path("/custom/cascade"
 
 Windsurf Cascade stores sessions as AES-256-GCM encrypted protobuf `.pb` files.
 
-- **Encryption**: AES-256-GCM with key `safeCodeiumworldKeYsecretBalloon` hardcoded in Windsurf's `language_server` binary.
+- **Encryption**: AES-256-GCM with key `safeCodeiumworldKeYsecretBalloon` hardcoded in Windsurf's `language_server` binary. Windsurf is now Devin Desktop, which keeps new sessions in Devin's database (see [DevinStore](#devinstore)).
 - **Protobuf type**: `CortexTrajectory` with repeated `CortexTrajectoryStep` messages.
 - **Step variants**: field 19 = `user_input`, field 20 = `planner_response`, field 30 = `checkpoint`/compaction.
 - **Session IDs**: trajectory UUIDs (field 1 in protobuf). Files are named by `cascade_id`.
@@ -293,7 +386,7 @@ store = FreebuffStore(defaults.freebuff_home, session_dir=Path("/custom/freebuff
 | `list_metadata(workers=1)` | Same as `list()` (metadata from the SQLite `threads` table). |
 | `load(session_id)` | Find by thread id in the `threads` table. |
 | `load_path(path)` | Load a project `desktop-v2.db` file (resolves the thread id from the db). |
-| `destination_path(session_id, cwd)` | Compute target: `projects/<slug(cwd)>-<id8>/desktop-v2.db`. |
+| `destination_path(session_id, cwd)` | Compute target: `projects/<slug(cwd)>-<project-id>/desktop-v2.db`. `project-id` is read from the project's `.freebuff/project-id` file. Without one, a session-id suffix is used. |
 | `write(path, records, overwrite=False)` | Create the project DB (`projects`/`threads`/`messages` tables) + `project.json`. |
 
 ### Freebuff Desktop Format
@@ -322,7 +415,50 @@ Freebuff Desktop may hold `desktop-v2.db` open with a WAL journal. `FreebuffStor
 {freebuff_home}/projects/<slug>-<project-id>/project.json
 ```
 
-Where `{freebuff_home}` is `$FREEBUFF_CONFIG_DIR` if set, otherwise `~/.config/freebuff-desktop`.
+Where `{freebuff_home}` is the folder of `$FREEBUFF_DESKTOP_STATE_PATH` if set, otherwise `~/.config/freebuff-desktop`.
+
+## AntigravityStore
+
+Google Antigravity keeps each conversation in a protobuf SQLite file (`conversations/<id>.db`) and mirrors its steps as JSONL. `AntigravityStore` reads the JSONL mirror. It does not read or write the protobuf file.
+
+```python
+from session_sdk import AntigravityStore
+
+store = AntigravityStore(defaults.antigravity_home)
+# Or with a custom brain directory:
+store = AntigravityStore(defaults.antigravity_home, session_dir=Path("/custom/brain"))
+```
+
+| Method | Description |
+|---|---|
+| `list(workers=1)` | Read the session rows of `conversation_summaries.db` that have a transcript. `message_count` is Antigravity's step count. |
+| `list_metadata(workers=1)` | Same as `list()`. |
+| `load(session_id)` | Read `transcript_full.jsonl`, or `transcript.jsonl` when there is no full copy, from `brain/<session-id>/.system_generated/logs/`. Raises `FileNotFoundError` if there is neither. |
+| `load_path(path)` | Load one transcript JSONL file. |
+| `destination_path(session_id, cwd)` | The transcript path for `session_id`. `cwd` is not used. |
+| `write(path, records, overwrite=False)` | Write the rows to both transcript files, and upsert the session's row in `conversation_summaries.db`. |
+
+### Reading
+
+The listing comes from `conversation_summaries.db`, so sessions appear as Antigravity lists them. `load()` reads the transcript:
+
+- `USER_INPUT` rows with `source=USER_EXPLICIT` are user messages.
+- `PLANNER_RESPONSE` rows with `source=MODEL` are assistant messages, with `thinking` and `tool_calls`. Rows with `status=ERROR` are skipped: Antigravity retried them, and their calls did not run.
+- `CHECKPOINT` rows that start with `# Resuming from a compaction` are compaction messages.
+- Other rows with `source=MODEL` (`GENERIC`, `RUN_COMMAND`, `VIEW_FILE`, ...) are tool results, in the order of the calls. `status=ERROR` or a non-zero `exit_code` marks a failed call.
+
+### Writing (experimental)
+
+`write()` produces a transcript (one JSONL row per message, with `source`, `type`, `status`, `created_at`, `content`, and `thinking` where present) and one row in `conversation_summaries.db`. It does not create `conversations/<id>.db`. Antigravity can list the imported session, but it may not be able to resume it in its UI.
+
+### Default Paths
+
+```
+<antigravity-home>/brain/<session-id>/.system_generated/logs/transcript.jsonl
+<antigravity-home>/conversation_summaries.db
+```
+
+Where `<antigravity-home>` is `ANTIGRAVITY_HOME` if set, otherwise `~/.gemini/antigravity`. The CLI's sessions in `<antigravity-home>-cli` are listed and loaded too. The `--antigravity-session-dir` flag replaces `brain/`.
 
 ## OmpStore
 
@@ -426,7 +562,7 @@ for summary in store.list():
 
 ### Command Code Format
 
-A session is `projects/<encoded cwd>/<session-id>.jsonl`. The folder is the cwd lowercased, with each run of other characters as `-` (`C:\Users\win\Desktop\app` becomes `c-users-win-desktop-app`). A session with no cwd goes to `root`.
+A session is `projects/<encoded cwd>/<session-id>.jsonl`. The folder is the cwd in lowercase, with words split at capitals and accents dropped, and each run of other characters as `-` (`C:\Users\win\Desktop\app` becomes `c-users-win-desktop-app`). A session with no cwd goes to `root`.
 
 Three layouts exist on disk. The CLI reads all three and rewrites an old file as version 3 the first time it opens it. The store converts in memory and never changes the source file.
 
@@ -466,22 +602,6 @@ Model names without a provider prefix (for example `claude-opus-4-6` from Claude
 
 The `--commandcode-home` flag replaces `~/.commandcode`. `--commandcode-session-dir` replaces the `projects` folder.
 
-## Caching Behavior
-
-All `SessionStore` subclasses cache two data structures after the first access:
-
-- **`_path_cache`**: `list[Path]` -- all session file paths, sorted. Avoids repeated `rglob` calls.
-- **`_id_index`**: `dict[str, Path]` -- maps session ID to file path. Enables O(1) `load(session_id)` lookups.
-
-Do not invalidate these caches without reason. If you add or remove session files on disk, create a new store instance.
-
-## See Also
-
-- [Models](models.md) -- `SessionSummary`, `NativeSession`, and other data classes.
-- [Paths](paths.md) -- `WindowsDefaults` for default path resolution.
-- [Converters](converters.md) -- how stores are used in conversion workflows.
-- [Trace Export](traces.md) -- how stores feed trace builders.
-
 ## T3Store
 
 T3 Code (t3.codes) keeps its data under `<T3 home>/userdata`. `T3Store` reads it read-only.
@@ -508,7 +628,7 @@ Both databases are opened with a `mode=ro` URI, so the store never writes to the
 
 ### Limits
 
-- Only text is read: user and assistant messages. Tool calls, approvals, checkpoints, and attachments are not converted.
+- Messages, reasoning, and tool calls are read from `statev2.sqlite`. T3 deletes the reasoning and tool calls of threads idle for about a month, and a legacy `state.sqlite` has text only. Approvals, checkpoints, and attachments are not converted.
 - Writing into T3 is experimental. See [Writing into T3](#writing-into-t3-experimental).
 - Each thread's virtual path is `<database>/<thread id>`. The search index treats the database file's stat as the thread's stat, so any change to the database re-indexes every T3 thread.
 - Non-UUID thread ids become a stable UUIDv5 in the target format (T3 ids contain colons, which Windows does not allow in file names). Exporting the same thread twice writes the same file.
@@ -532,14 +652,16 @@ How it works:
   Migrations 55 and later are not in the file, because
   T3 creates them itself.
 - The thread keeps the session's title (first user message), working directory (the project's
-  workspace root), and user and assistant text in order. Tool calls, approvals, checkpoints, and
-  attachments are not written. Contextual messages are dropped, and compaction summaries become
+  workspace root), and user and assistant text in order. Reasoning, tool calls and
+  outputs are written as text inside the assistant message. Approvals, checkpoints, and attachments
+  are not written. Contextual messages are dropped, and compaction summaries become
   assistant messages.
 - The thread runs on the `--t3-provider` driver with that driver's default model, because model
   names do not carry across providers. It starts with `approval-required` runtime mode, so the
   imported history cannot act on its own.
 - Thread and message ids are stable, so exporting the same session twice writes the same
-  thread. `--on-conflict update` skips threads whose message count has not changed.
+  thread. The converter's `has_changes()` skips threads whose message count has not changed.
+  The CLI's `--on-conflict update` compares file modification times, as it does for other targets.
 
 Guards. A write is refused when:
 
@@ -568,3 +690,19 @@ on an empty SQLite file. Then dump the non-internal `sqlite_master` SQL and ever
 keeping the header comment. The script is not kept in this repo, because the Python package does
 not depend on it.
 
+## Caching Behavior
+
+Most `SessionStore` subclasses cache three things after the first access:
+
+- **`_path_cache`**: the sorted list of session file paths. Avoids repeated directory scans.
+- **`_id_index`**: a dict from session ID to file path. Makes `load(session_id)` a dictionary lookup.
+- **`_summary_memo`**: per-file listing results, keyed by the file's modification time and size (and the SQLite `-wal` file's, where one exists). A file that has not changed is not read again.
+
+After sessions are added or removed on disk, call `invalidate_paths()` on the store. It clears `_path_cache` and `_id_index`, so the next listing sees the new files. Cached per-file summaries stay valid, because each is checked against its file's stamp.
+
+## See Also
+
+- [Models](models.md) -- `SessionSummary`, `NativeSession`, and other data classes.
+- [Paths](paths.md) -- `WindowsDefaults` for default path resolution.
+- [Converters](converters.md) -- how stores are used in conversion workflows.
+- [Trace Export](traces.md) -- how stores feed trace builders.

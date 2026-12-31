@@ -1,3 +1,7 @@
+---
+description: "Install UniSessions with pip to convert and search Claude Code, Codex, OpenCode and other AI coding sessions."
+---
+
 # Installation
 
 ## From PyPI (Recommended)
@@ -14,8 +18,8 @@ pip install "unisessions[fast]"       # orjson + google-re2 for faster JSON and 
 pip install "unisessions[mcp,fast]"   # everything
 ```
 
-This installs the `session_sdk` package, the `unisessions` CLI, and the
-`unisessions-mcp` console script entry point.
+This installs the `session_sdk` package and the `unisessions-mcp` console script entry point.
+The CLI runs as `python -m unisessions`. No `unisessions` console script is installed.
 
 ## From Source
 
@@ -35,6 +39,7 @@ pip install -e .
 
 | Package | Required | Purpose |
 |---|---|---|
+| `zstandard>=0.22.0` | Yes | Reads the sessions that Codex compresses (`.jsonl.zst`). |
 | `tiktoken>=0.7.0` | Yes | Token estimation for Pi assistant message usage fields. |
 | `cryptography>=42.0.0` | Yes | AES-256-GCM decryption for Windsurf Cascade sessions. |
 | `orjson>=3.10.0` | No (auto-detected) | 2x faster JSON parsing. Falls back to stdlib `json` if absent. |
@@ -54,6 +59,9 @@ python -m unisessions list windsurf
 python -m unisessions list grok
 python -m unisessions list freebuff
 python -m unisessions list omp
+python -m unisessions list commandcode
+python -m unisessions list antigravity
+python -m unisessions list t3
 ```
 
 Each command should print a tab-separated list of sessions or "no sessions found."

@@ -1,3 +1,7 @@
+---
+description: "Which parts of a session each AI coding agent format keeps: tool calls, outputs, reasoning and compaction."
+---
+
 # Data Fidelity
 
 UniSessions performs **text-history conversions**, not full behavioral state replay. This page documents exactly what is preserved and what is not when converting sessions between tools.
@@ -10,7 +14,7 @@ All user and assistant text messages are extracted from the source format and wr
 
 ### Compaction Summaries
 
-Compaction markers are preserved across all ten formats. Each format's builder emits the correct compaction entry type so the target tool can reconstruct context using its native compaction logic.
+Each target's builder writes its own compaction entry, so the target tool can reconstruct context with its native compaction logic. Grok, Freebuff and T3 Code have no such entry, so there the summary is a labelled text message.
 
 | Target | Compaction Representation |
 |---|---|
@@ -18,10 +22,16 @@ Compaction markers are preserved across all ten formats. Each format's builder e
 | Codex | `type="compacted"` record with `payload.message` |
 | OpenCode | User message with `CompactionPart` + assistant message with `summary=True` |
 | Claude | `type="system"` record with `subtype="compact_boundary"` |
+| Devin | `system` step with `extra.compaction` in the ATIF transcript |
+| Factory | Dropped. The Factory builder skips compaction messages |
 | Windsurf | Checkpoint step (field 30) in `CortexTrajectory` protobuf |
 | Grok | Compaction summaries import as `user_message_chunk` envelopes |
 | Freebuff | Text part with `[compaction summary]` prefix |
 | OMP | `type="compaction"` entry whose `firstKeptEntryId` is its own id |
+| Command Code | `compaction` entry whose `firstKeptEntryId` is its own id |
+| Antigravity | yes / yes (`thinking` on `PLANNER_RESPONSE` rows) | yes / yes (`tool_calls`, then one result row per call) |
+| Factory | `compaction_state` record with `summaryText` |
+| T3 Code | yes / as text (deleted by T3 after about a month idle) | yes / as text (same) |
 
 ### Session Metadata
 
@@ -57,7 +67,7 @@ Token estimation is per-turn, not cumulative. The builder accumulates input toke
 
 ### Tool Calls and Tool Outputs
 
-Tool calls and their outputs are carried across formats where the target has a representation. Each tool call keeps its name, arguments, output, and error flag. The table at the end of this page lists what each format holds. Some source tools are not decoded yet (for example Windsurf's non-shell steps), so their calls are not converted. The search index still indexes chat text only.
+Tool calls and their outputs are carried across formats where the target has a representation. Each tool call keeps its name, arguments, output, and error flag. The table at the end of this page lists what each format holds. A few formats lack a part, such as an error flag: see [Known limits](#known-limits). The search index still indexes chat text only.
 
 ### Approval State
 
@@ -77,7 +87,7 @@ Events that exist only in the source tool's UI layer (e.g. Pi's `thinking_level_
 
 ### Reasoning / Thinking Content
 
-Assistant reasoning is carried into the thinking field of each assistant message and written back as that format's thinking block. Codex keeps reasoning encrypted, so only the readable summary is available. T3 Code's legacy database has no field for reasoning or tool calls, so T3 writes keep text only.
+Assistant reasoning is carried into the thinking field of each assistant message and written back as that format's thinking block. Codex keeps reasoning encrypted, so only the readable summary is available. T3 Code imports only messages, so for T3 the reasoning, tool calls and outputs are written as text inside the assistant message.
 
 ### Format Support
 
@@ -92,13 +102,26 @@ Assistant reasoning is carried into the thinking field of each assistant message
 | Windsurf | planner thinking / yes (field 3) | `run_command`, grep, view file, list directory, find files, and MCP calls, with outputs from the command-result steps / `run_command` only |
 | Grok (grok-cli `grok.db`, and Grok Build folders) | yes / yes (`reasoning` part; read from Grok Build folders too) | yes / yes (`tool-call` and `tool-result` parts, read from Grok Build ACP `tool_call` updates) |
 | Freebuff | yes / yes (`reasoning` part) | yes / yes (`tool` part) |
-| T3 Code | no / no (text only) | no / no (text only) |
+| OMP | yes / yes (`thinking` block, unsigned) | yes / yes (`toolCall` block, `toolResult` message) |
+| Command Code | yes / yes (`thinking` block, empty `signature`) | yes / yes (`tool_use`, `tool_result`) |
+| Antigravity | yes / yes (`thinking` on `PLANNER_RESPONSE` rows) | no / no. Tool activity rows are skipped |
+| T3 Code | yes / no (deleted by T3 after about a month idle) | yes / no (same) |
 
-Claude Code removes thinking blocks before each request (checked in the Claude Code bundle), so the unsigned thinking blocks written for it are kept for display only. Behavior against the live API was not tested.
+Imported thinking has no signature. When the API rejects such a block, Claude Code removes the thinking blocks from the request and tries again (seen in the bundled code of 2.1.308; not tested against the live API).
+
+### Known limits
+
+- **Codex and Windsurf** have no error flag for a tool call, so a failed call keeps its output but not the flag. When reading Codex, a non-zero exit code in the output sets the flag.
+- **Factory** has no error flag in its own files either. A failed call is recognised by an output that starts with `Error:` or ends with a non-zero exit code.
+- **Freebuff** does not store the output of most tools. Those calls have no output to carry.
+- **Antigravity** keeps a full transcript only for newer sessions. For older ones, long values are cut in the middle by Antigravity itself. Conversations that exist only as encrypted `.pb` files cannot be read and are not listed. Sessions written to Antigravity are listed by it but cannot be resumed.
+- **Windsurf** steps other than the ones in the table are not decoded.
+- **Images** and other attachments are not carried.
+- **Branches**: a rewind leaves the abandoned branch in the file. For Pi, OMP and Claude Code only the active branch is exported.
 
 ## Contextual Messages
 
-Codex injects contextual messages into sessions: developer permissions, AGENTS.md instructions, environment context, skills, plugins, and other system-level prompts. These are detected by `MessageExtractor._is_contextual()` via 19+ marker patterns and marked with `is_contextual=True`.
+Codex injects contextual messages into sessions: developer permissions, AGENTS.md instructions, environment context, skills, plugins, and other system-level prompts. These are detected by `MessageExtractor._is_contextual()` via 25 marker patterns and marked with `is_contextual=True`.
 
 **During export**: Contextual messages are skipped by all builders. They are not written to the target format because they would cause payload overflow or silent drops in tools that do not expect them.
 

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from session_sdk.converters import (
@@ -95,6 +98,7 @@ from session_sdk.converters import (
     GrokToFactoryConverter,
     GrokToOpenCodeConverter,
     GrokToPiConverter,
+    GrokToFreebuffConverter,
     GrokToWindsurfConverter,
     OpenCodeToFactoryConverter,
     OpenCodeToFreebuffConverter,
@@ -133,9 +137,50 @@ from session_sdk.converters import (
 from session_sdk.models import ConversionPlan, SessionSummary
 from session_sdk.paths import SessionIdFactory, WindowsDefaults
 from session_sdk.stores import T3_PROVIDER_DRIVERS, T3WriteError, destination_exists, AntigravityStore, ClaudeStore, CodexStore, CommandCodeStore, DevinStore, FactoryStore, FreebuffStore, GrokStore, OmpStore, OpenCodeStore, PiDcpStore, PiStore, T3Store, WindsurfStore
-from session_sdk.options import ConversionOptions, conversion_options
+from session_sdk.options import ConversionOptions, conversion_options, tool_patterns
 from session_sdk.traces import TRACE_FORMATS, build_trace
 from session_sdk.converters import MessageExtractor
+
+PROVIDERS = ("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "t3", "omp", "commandcode")
+
+#: These targets keep all sessions in one shared database, so parallel processes would wait on its lock.
+_SHARED_DATABASE_TARGETS = {"freebuff", "antigravity"}
+#: Sessions above this size are exported one at a time: each one needs several times its size in memory.
+_LARGE_SESSION_BYTES = 200_000_000
+
+
+class _LoadOnce:
+    """A store that keeps the last session each thread loaded, so several targets share one parse."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+        self._last = threading.local()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def load(self, session_id: str) -> Any:
+        if getattr(self._last, "session_id", None) != session_id:
+            self._last.session = None
+            self._last.session = self._store.load(session_id)
+            self._last.session_id = session_id
+        return self._last.session
+
+
+_worker: tuple[CliApp, dict[str, Any], argparse.Namespace] | None = None
+
+
+def _start_worker(args: argparse.Namespace) -> None:
+    global _worker
+    app = CliApp()
+    _worker = (app, app._bulk_converters(args), args)
+
+
+def _convert_in_worker(session_id: str) -> tuple[str, str, str]:
+    assert _worker is not None
+    app, converters, args = _worker
+    with conversion_options(app._options(args)):
+        return app._convert_targets(converters, args, session_id)
 
 
 class CliApp:
@@ -143,8 +188,16 @@ class CliApp:
         self._argv = argv
 
     def run(self) -> int:
-        args = self._parser().parse_args(self._argv)
-        options = self._options(args)
+        parser = self._parser()
+        args = parser.parse_args(self._argv)
+        try:
+            options = self._options(args)
+        except ValueError as error:
+            parser.error(str(error))
+        for stream in (sys.stdout, sys.stderr):
+            # A folder name the console's code page lacks must not stop a listing.
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="backslashreplace")
         with conversion_options(options):
             return self._run_parsed(args)
 
@@ -155,9 +208,14 @@ class CliApp:
         return ConversionOptions(
             include_thinking=base.include_thinking and not getattr(args, "no_thinking", False),
             include_tool_calls=base.include_tool_calls and not getattr(args, "no_tool_calls", False),
+            include_tool_outputs=base.include_tool_outputs and not getattr(args, "no_tool_outputs", False),
+            include_compaction=base.include_compaction and not getattr(args, "no_compaction", False),
+            only_tools=tool_patterns(getattr(args, "only_tools", None)) or base.only_tools,
+            exclude_tools=base.exclude_tools + tool_patterns(getattr(args, "exclude_tools", None)),
+            max_tool_output=limit if (limit := getattr(args, "max_tool_output", None)) is not None else base.max_tool_output,
         )
 
-    def _run_parsed(self, args: argparse.Namespace) -> int:
+    def _stores(self, args: argparse.Namespace) -> dict[str, Any]:
         defaults = WindowsDefaults()
         codex = CodexStore(
             Path(args.codex_home or defaults.codex_home),
@@ -209,15 +267,33 @@ class CliApp:
             Path(args.commandcode_home or defaults.commandcode_home),
             self._optional_path(args.commandcode_session_dir),
         )
+        return {
+            "codex": codex,
+            "pi": pi,
+            "pi-dcp": dcp,
+            "opencode": opencode,
+            "claude": claude,
+            "devin": devin,
+            "factory": factory,
+            "windsurf": windsurf,
+            "grok": grok,
+            "freebuff": freebuff,
+            "antigravity": antigravity,
+            "t3": t3,
+            "omp": omp,
+            "commandcode": commandcode,
+        }
+
+    def _run_parsed(self, args: argparse.Namespace) -> int:
+        stores = self._stores(args)
 
         if args.command == "list":
-            store = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "t3": t3, "omp": omp, "commandcode": commandcode}[args.provider]
-            summaries = store.list(workers=args.workers or 1)
+            summaries = stores[args.provider].list(workers=args.workers or 8)
             self._print_summaries(summaries)
             return 0
 
         if args.command == "to-trace":
-            return self._to_trace(args, codex, pi, opencode, claude, devin, factory, windsurf, grok, freebuff, antigravity, t3, omp, commandcode)
+            return self._to_trace(args, stores)
 
         id_factory = SessionIdFactory(preserve_ids=not args.new_id)
         if args.command in ("codex-to-pi", "pi-to-codex", "codex-to-opencode",
@@ -283,13 +359,13 @@ class CliApp:
                             "antigravity-to-omp", "omp-to-antigravity",
                             "antigravity-to-commandcode", "commandcode-to-antigravity",
                             ):
-            return self._single_convert(args, codex, pi, dcp, opencode, claude, devin, factory, windsurf, grok, freebuff, antigravity, t3, omp, commandcode, id_factory)
+            return self._single_convert(args, stores, id_factory)
 
         if args.command == "codex-to-pi-all":
-            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=["pi"])
+            return self._bulk_export(stores, args)
 
         if args.command == "export-all":
-            return self._bulk_export({"codex": codex, "pi": pi, "pi-dcp": dcp, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "omp": omp, "commandcode": commandcode}, id_factory, args, targets=args.targets)
+            return self._bulk_export(stores, args)
 
         raise ValueError(f"Unsupported command: {args.command}")
 
@@ -325,8 +401,8 @@ class CliApp:
         subparsers = parser.add_subparsers(dest="command", required=True)
 
         list_parser = subparsers.add_parser("list")
-        list_parser.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "t3", "omp", "commandcode"))
-        list_parser.add_argument("--workers", type=int, default=None, help="Number of parallel workers for listing (default: 1).")
+        list_parser.add_argument("provider", choices=PROVIDERS)
+        list_parser.add_argument("--workers", type=int, default=None, help="Number of parallel workers for listing (default: 8).")
 
         codex_to_pi = subparsers.add_parser("codex-to-pi")
         CliApp._add_convert_args(codex_to_pi)
@@ -736,16 +812,17 @@ class CliApp:
 
         codex_to_pi_all = subparsers.add_parser("codex-to-pi-all")
         CliApp._add_bulk_args(codex_to_pi_all)
+        codex_to_pi_all.set_defaults(source="codex", targets=["pi"])
 
         export_all = subparsers.add_parser("export-all")
         CliApp._add_bulk_args(export_all)
-        export_all.add_argument("--targets", nargs="+", default=["pi"], choices=("pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "omp", "commandcode"))
+        export_all.add_argument("--source", default="codex", choices=PROVIDERS, help="Provider to export from (default: codex).")
+        export_all.add_argument("--targets", nargs="+", default=["pi"], choices=[name for name in PROVIDERS if name != "t3"])
 
         to_trace = subparsers.add_parser("to-trace")
-        to_trace.add_argument("provider", choices=("codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "t3", "omp", "commandcode"))
+        to_trace.add_argument("provider", choices=PROVIDERS)
         to_trace.add_argument("session_id")
-        to_trace.add_argument("--no-thinking", action="store_true", help="Leave reasoning out of the output (default: carried over).")
-        to_trace.add_argument("--no-tool-calls", action="store_true", help="Leave tool calls and their outputs out of the output (default: carried over).")
+        CliApp._add_content_args(to_trace)
         to_trace.add_argument("--format", choices=TRACE_FORMATS, default="sts",
                               help="Trace format: sts (HuggingFace), openai (fine-tuning), or sharegpt.")
         to_trace.add_argument("--output", "-o", default=None,
@@ -760,94 +837,116 @@ class CliApp:
         return Path(value)
 
     @staticmethod
+    def _add_content_args(parser: argparse.ArgumentParser) -> None:
+        """Switches for what is carried. Without any, everything is."""
+        group = parser.add_argument_group("content", "Everything is carried by default. These leave parts out.")
+        group.add_argument("--no-thinking", action="store_true", help="Leave out reasoning.")
+        group.add_argument("--no-tool-calls", action="store_true", help="Leave out tool calls and their outputs.")
+        group.add_argument("--no-tool-outputs", action="store_true", help="Leave out tool outputs, but keep the calls.")
+        group.add_argument("--no-compaction", action="store_true", help="Leave out compaction summaries.")
+        group.add_argument("--only-tools", metavar="NAMES", help="Keep only calls to these tools, comma-separated, * as wildcard.")
+        group.add_argument("--exclude-tools", metavar="NAMES", help="Leave out calls to these tools, comma-separated, * as wildcard.")
+        group.add_argument("--max-tool-output", metavar="N", type=int, help="Cut each tool output to N characters.")
+
+    @staticmethod
     def _add_bulk_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--write", action="store_true", help="Write converted sessions.")
-        parser.add_argument("--no-thinking", action="store_true", help="Leave reasoning out of the output (default: carried over).")
-        parser.add_argument("--no-tool-calls", action="store_true", help="Leave tool calls and their outputs out of the output (default: carried over).")
+        CliApp._add_content_args(parser)
         parser.add_argument("--overwrite", action="store_true", help="Allow replacing existing destinations.")
         parser.add_argument("--new-id", action="store_true", help="Generate new target session IDs.")
         parser.add_argument("--workers", type=int, default=None, help="Number of parallel workers (default: 8).")
         parser.add_argument("--on-conflict", choices=("skip", "overwrite", "fork", "update"), default="skip",
                             help="Conflict resolution: skip, overwrite, fork (new ID), or update (overwrite if changed).")
 
-    @staticmethod
-    def _codex_converter(target: str, stores: dict[str, object], id_factory: SessionIdFactory):
-        """Converter from Codex to one export target. Every target is supported, as in the single commands."""
-        codex = stores["codex"]
-        if target == "pi":
-            return CodexToPiConverter(codex, stores["pi"], stores["pi-dcp"], id_factory)  # type: ignore[arg-type]
-        builders = {
-            "opencode": CodexToOpenCodeConverter,
-            "claude": CodexToClaudeConverter,
-            "devin": CodexToDevinConverter,
-            "factory": CodexToFactoryConverter,
-            "windsurf": CodexToWindsurfConverter,
-            "grok": CodexToGrokConverter,
-            "freebuff": CodexToFreebuffConverter,
-            "antigravity": CodexToAntigravityConverter,
-            "omp": ToOmpConverter,
-            "commandcode": ToCommandCodeConverter,
-        }
-        return builders[target](codex, stores[target], id_factory)  # type: ignore[call-arg, arg-type]
+    def _bulk_converters(self, args: argparse.Namespace) -> dict[str, Any]:
+        """The converter for each target of a bulk command."""
+        stores = self._stores(args)
+        stores[args.source] = _LoadOnce(stores[args.source])
+        converters = self._converters(args, stores, SessionIdFactory(preserve_ids=not args.new_id))
+        return {target: converters[f"{args.source}-to-{target}"]() for target in args.targets}
 
-    def _bulk_export(
-        self,
-        stores: dict[str, object],
-        id_factory: SessionIdFactory,
-        args: argparse.Namespace,
-        targets: list[str],
-    ) -> int:
+    def _convert_targets(self, converters: dict[str, Any], args: argparse.Namespace, session_id: str) -> tuple[str, str, str]:
+        try:
+            results = []
+            for target, converter in converters.items():
+                plan = converter.plan(session_id)
+                if self._destination_taken(converter, plan):
+                    action = self._resolve_conflict(args, plan)
+                    if action == "skip":
+                        results.append(f"{target}:skipped")
+                        continue
+                    if action == "fork":
+                        plan = converter.plan(session_id, target_id=str(uuid4()))
+                converter.write(plan, overwrite=True)
+                results.append(f"{target}:ok")
+            return session_id, ",".join(results), ""
+        except Exception as exc:
+            return session_id, "failed", f"{type(exc).__name__}: {exc}"
+
+    def _bulk_export(self, stores: dict[str, Any], args: argparse.Namespace) -> int:
         workers = args.workers or 8
-        codex = stores["codex"]
-        summaries = codex.list(workers=1)  # type: ignore[attr-defined]
+        if args.source in args.targets:
+            print(f"error: {args.source} is the source, so it cannot be a target too", file=sys.stderr)
+            return 2
+        summaries = stores[args.source].list(workers=workers)
         total = len(summaries)
-        print(f"Found {total} Codex sessions. Workers: {workers}. Targets: {', '.join(targets)}")
+        print(f"Found {total} {args.source} sessions. Workers: {workers}. Targets: {', '.join(args.targets)}")
         if not args.write:
             print("Dry run -- use --write to export.")
             return 0
 
-        converters = {target: self._codex_converter(target, stores, id_factory) for target in targets}
-
-        exported = 0
-        skipped = 0
-        failed = 0
-
-        def convert_one(summary: SessionSummary) -> tuple[str, str, str]:
-            sid = summary.session_id
+        small: list[str] = []
+        large: list[str] = []
+        for summary in summaries:
             try:
-                results = []
-                for target in targets:
-                    converter = converters[target]
-                    plan = converter.plan(sid)
-                    if self._destination_taken(converter, plan):
-                        action = self._resolve_conflict(args, plan)
-                        if action == "skip":
-                            results.append(f"{target}:skipped")
-                            continue
-                        if action == "fork":
-                            plan = converter.plan(sid, target_id=str(uuid4()))
-                    converter.write(plan, overwrite=True)
-                    results.append(f"{target}:ok")
-                return sid, ",".join(results), ""
-            except Exception as exc:
-                return sid, "failed", str(exc)
+                size = summary.path.stat().st_size
+            except OSError:
+                size = 0  # a session inside a database has no file of its own
+            (large if size > _LARGE_SESSION_BYTES else small).append(summary.session_id)
 
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="export") as executor:
-            future_to_summary = {executor.submit(convert_one, s): s for s in summaries}
-            for i, future in enumerate(as_completed(future_to_summary), start=1):
-                sid, status, detail = future.result()
-                if "failed" in status:
-                    failed += 1
-                    print(f"[{i}/{total}] {sid} ... FAILED: {detail}", file=sys.stderr)
-                elif "skipped" in status and "ok" not in status:
-                    skipped += 1
-                    print(f"[{i}/{total}] {sid} ... SKIPPED ({status})")
-                else:
-                    exported += 1
-                    print(f"[{i}/{total}] {sid} ... OK ({status})")
+        counts = {"exported": 0, "skipped": 0, "failed": 0}
+        done = 0
 
-        print(f"\nExported: {exported}, skipped: {skipped}, failed: {failed}")
-        return 0 if failed == 0 else 1
+        def report(result: tuple[str, str, str]) -> None:
+            nonlocal done
+            done += 1
+            sid, status, detail = result
+            if status == "failed":
+                counts["failed"] += 1
+                print(f"[{done}/{total}] {sid} ... FAILED: {detail}", file=sys.stderr)
+            elif "skipped" in status and "ok" not in status:
+                counts["skipped"] += 1
+                print(f"[{done}/{total}] {sid} ... SKIPPED ({status})")
+            else:
+                counts["exported"] += 1
+                print(f"[{done}/{total}] {sid} ... OK ({status})")
+
+        converters = self._bulk_converters(args)
+        # Parsing JSON holds Python's lock, so threads do not make it faster. Processes do, once there
+        # is enough work to pay for starting them.
+        separate = workers > 1 and len(small) > 16 and not _SHARED_DATABASE_TARGETS & set(args.targets)
+        executor: Executor
+        if separate:
+            executor = ProcessPoolExecutor(max_workers=min(workers, len(small)), initializer=_start_worker, initargs=(args,))
+        else:
+            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="export")
+        with executor:
+            futures = {
+                # Threads start without the caller's conversion options, so each task carries a copy.
+                executor.submit(_convert_in_worker, sid) if separate
+                else executor.submit(contextvars.copy_context().run, self._convert_targets, converters, args, sid): sid
+                for sid in small
+            }
+            for future in as_completed(futures):
+                try:
+                    report(future.result())
+                except Exception as exc:  # a worker process that died
+                    report((futures[future], "failed", f"{type(exc).__name__}: {exc}"))
+        for sid in large:
+            report(self._convert_targets(converters, args, sid))
+
+        print(f"\nExported: {counts['exported']}, skipped: {counts['skipped']}, failed: {counts['failed']}")
+        return 0 if counts["failed"] == 0 else 1
 
     @staticmethod
     def _add_t3_target_args(parser: argparse.ArgumentParser) -> None:
@@ -862,33 +961,30 @@ class CliApp:
     def _add_convert_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("session_id")
         parser.add_argument("--write", action="store_true", help="Write the converted session.")
-        parser.add_argument("--no-thinking", action="store_true", help="Leave reasoning out of the output (default: carried over).")
-        parser.add_argument("--no-tool-calls", action="store_true", help="Leave tool calls and their outputs out of the output (default: carried over).")
+        CliApp._add_content_args(parser)
         parser.add_argument("--overwrite", action="store_true", help="Allow replacing an existing destination.")
         parser.add_argument("--new-id", action="store_true", help="Generate a new target session ID.")
         parser.add_argument("--on-conflict", choices=("skip", "overwrite", "fork", "update"), default="skip",
                             help="Conflict resolution: skip, overwrite, fork (new ID), or update (overwrite if changed).")
 
-    def _single_convert(
-        self,
-        args: argparse.Namespace,
-        codex: CodexStore,
-        pi: PiStore,
-        dcp: PiDcpStore,
-        opencode: OpenCodeStore,
-        claude: ClaudeStore,
-        devin: DevinStore,
-        factory: FactoryStore,
-        windsurf: WindsurfStore,
-        grok: GrokStore,
-        freebuff: FreebuffStore,
-        antigravity: AntigravityStore,
-        t3: T3Store,
-        omp: OmpStore,
-        commandcode: CommandCodeStore,
-        id_factory: SessionIdFactory,
-    ) -> int:
-        converters = {
+    @staticmethod
+    def _converters(args: argparse.Namespace, stores: dict[str, Any], id_factory: SessionIdFactory) -> dict[str, Any]:
+        """One entry per direction, ``<source>-to-<target>``, each building its converter when called."""
+        codex = stores["codex"]
+        pi = stores["pi"]
+        dcp = stores["pi-dcp"]
+        opencode = stores["opencode"]
+        claude = stores["claude"]
+        devin = stores["devin"]
+        factory = stores["factory"]
+        windsurf = stores["windsurf"]
+        grok = stores["grok"]
+        freebuff = stores["freebuff"]
+        antigravity = stores["antigravity"]
+        t3 = stores["t3"]
+        omp = stores["omp"]
+        commandcode = stores["commandcode"]
+        return {
             "codex-to-pi": lambda: CodexToPiConverter(codex, pi, dcp, id_factory),
             "pi-to-codex": lambda: PiToCodexConverter(pi, codex, id_factory),
             "codex-to-opencode": lambda: CodexToOpenCodeConverter(codex, opencode, id_factory),
@@ -1046,6 +1142,9 @@ class CliApp:
             "antigravity-to-commandcode": lambda: ToCommandCodeConverter(antigravity, commandcode, id_factory),
             "commandcode-to-antigravity": lambda: CommandCodeToAntigravityConverter(commandcode, antigravity, id_factory),
         }
+
+    def _single_convert(self, args: argparse.Namespace, stores: dict[str, Any], id_factory: SessionIdFactory) -> int:
+        converters = self._converters(args, stores, id_factory)
         converter = converters[args.command]()
         sid = args.session_id
 
@@ -1083,55 +1182,28 @@ class CliApp:
                 return 2
         return 0
 
-    def _to_trace(
-        self,
-        args: argparse.Namespace,
-        codex: CodexStore,
-        pi: PiStore,
-        opencode: OpenCodeStore,
-        claude: ClaudeStore,
-        devin: DevinStore,
-        factory: FactoryStore,
-        windsurf: WindsurfStore,
-        grok: GrokStore,
-        freebuff: FreebuffStore,
-        antigravity: AntigravityStore,
-        t3: T3Store,
-        omp: OmpStore,
-        commandcode: CommandCodeStore,
-    ) -> int:
-        stores = {"codex": codex, "pi": pi, "opencode": opencode, "claude": claude, "devin": devin, "factory": factory, "windsurf": windsurf, "grok": grok, "freebuff": freebuff, "antigravity": antigravity, "t3": t3, "omp": omp, "commandcode": commandcode}
-        store = stores[args.provider]
-        session = store.load(args.session_id)
-        extractor = MessageExtractor()
-        extractors = {
-            "codex": extractor.from_codex,
-            "pi": extractor.from_pi,
-            "opencode": extractor.from_opencode,
-            "claude": extractor.from_claude,
-            "devin": extractor.from_devin,
-            "factory": extractor.from_factory,
-            "windsurf": extractor.from_windsurf,
-            "grok": extractor.from_grok,
-            "freebuff": extractor.from_freebuff,
-            "antigravity": extractor.from_antigravity,
-            "t3": extractor.from_t3,
-            "omp": extractor.from_omp,
-            "commandcode": extractor.from_commandcode,
-        }
-        messages = extractors[args.provider](session)
+    def _to_trace(self, args: argparse.Namespace, stores: dict[str, Any]) -> int:
+        session = stores[args.provider].load(args.session_id)
+        messages = MessageExtractor().from_session(session)
         records = build_trace(args.format, session, messages)
 
         from session_sdk.jsonl import _dumps
 
-        lines = [_dumps(r).decode("utf-8") for r in records]
-        output = "\n".join(lines) + "\n"
-
+        output = b"".join(_dumps(record) + b"\n" for record in records)
         if args.write and args.output:
-            Path(args.output).write_text(output, encoding="utf-8")
+            Path(args.output).write_bytes(output)
             print(f"Wrote {len(records)} records to {args.output}")
+            return 0
+        if args.output:
+            print(f"Dry run -- use --write to save to {args.output}. Printing instead.", file=sys.stderr)
+        # Bytes, because the console's code page may not have every character.
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            sys.stdout.write(output.decode("utf-8"))
         else:
-            sys.stdout.write(output)
+            sys.stdout.flush()
+            buffer.write(output)
+            buffer.flush()
         return 0
 
     @staticmethod

@@ -1,6 +1,7 @@
 # Core dependencies (required)
 tiktoken>=0.7.0
 cryptography>=42.0.0
+zstandard>=0.22.0
 
 # Optional: faster JSON parsing (2x speedup, auto-detected at runtime)
 orjson>=3.10.0

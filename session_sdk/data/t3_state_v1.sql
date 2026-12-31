@@ -2,7 +2,7 @@
 -- Generated from pingdotgg/t3code commit 9a3070bcf023c3c025633659addeef4cf628133a by running
 -- runMigrations({ toMigrationInclusive: 54 }) on an empty database, then dumping sqlite_master
 -- and effect_sql_migrations. Migration 55+ (orchestration v2) is intentionally absent: T3 creates
--- statev2.sqlite from this file on first launch and runs the v2 migrations there.
+-- statev2.sqlite from the state.sqlite we build with this template on first launch, and runs the v2 migrations there.
 -- Do not edit by hand. Regenerate from a T3 checkout when the legacy schema changes.
 CREATE TABLE auth_pairing_links (
       id TEXT PRIMARY KEY,

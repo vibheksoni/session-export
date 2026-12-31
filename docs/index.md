@@ -1,14 +1,18 @@
 ---
+description: "Convert AI coding sessions between Claude Code, Codex, OpenCode, Pi, Antigravity, Devin, Windsurf, Grok and more, with tool calls and reasoning. CLI, Python SDK and MCP server."
 hide:
   - navigation
   - toc
 ---
 
-# UniSessions
+# UniSessions: convert AI coding agent sessions
+
+![UniSessions converts sessions between 13 AI coding agents](assets/banner.png)
 
 Convert AI coding CLI sessions between **Codex**, **Claude Code**, **Pi**,
 **OpenCode**, **Devin**, **Factory**, **Windsurf Cascade**, **Grok Build**,
-**Freebuff Desktop**, and **OMP** (oh-my-pi). SDK, CLI, MCP chat recall, and
+**Freebuff Desktop**, **OMP** (oh-my-pi), **Command Code**, and **Google
+Antigravity**. T3 Code threads can be read too. SDK, CLI, MCP chat recall, and
 trace export for fine-tuning.
 
 [![PyPI](https://img.shields.io/pypi/v/unisessions?logo=pypi&logoColor=white)](https://pypi.org/project/unisessions/)
@@ -17,6 +21,7 @@ trace export for fine-tuning.
 [![GitHub stars](https://img.shields.io/github/stars/vibheksoni/session-export?style=social)](https://github.com/vibheksoni/session-export/stargazers)
 
 [:material-download: Install](installation.md){ .md-button .md-button--primary }
+[:material-swap-horizontal: Move a session](convert-sessions.md){ .md-button }
 [:material-rocket-launch: Quick Start](quickstart.md){ .md-button }
 [:material-github: GitHub](https://github.com/vibheksoni/session-export){ .md-button }
 
@@ -24,8 +29,9 @@ trace export for fine-tuning.
 
 ## Why I built this
 
-I use a lot of AI coding CLIs — Codex, Claude Code, Pi, OpenCode, Devin,
-Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP — and wanted to move a session from one tool into another without
+I use a lot of AI coding CLIs (Codex, Claude Code, Pi, OpenCode, Devin,
+Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP, Command Code,
+Antigravity) and wanted to move a session from one tool into another without
 losing the useful conversation history.
 
 I looked for a tool that could convert one AI CLI session into another and
@@ -38,8 +44,8 @@ explaining the same thing again.
 
 So this does three things:
 
-- **Move sessions** between Codex, Pi, OpenCode, Claude Code, Devin,
-  Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, and OMP in any direction — all 90 combinations
+- **Move sessions** between the 12 standard providers in any direction, and
+  between them and T3 Code (156 directions in total)
 - **Export traces** in HuggingFace STS, OpenAI fine-tuning, or ShareGPT
   format for Hub upload or model training
 - **Search chat history** across all sessions, providers, and projects so
@@ -50,23 +56,12 @@ and MCP server are just built on top of the SDK.
 
 ## Features
 
-### 90 conversion directions
+### 156 conversion directions
 
-Convert any session to any other format. All ten providers are supported in
-every direction.
-
-| From \ To | Pi | Codex | OpenCode | Claude | Devin | Factory | Windsurf | Grok | Freebuff | OMP |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **Codex** | ✓ | -- | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Pi** | -- | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **OpenCode** | ✓ | ✓ | -- | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Claude** | ✓ | ✓ | ✓ | -- | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Devin** | ✓ | ✓ | ✓ | ✓ | -- | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Factory** | ✓ | ✓ | ✓ | ✓ | ✓ | -- | ✓ | ✓ | ✓ | ✓ |
-| **Windsurf** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | -- | ✓ | ✓ | ✓ |
-| **Grok** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | -- | ✓ | ✓ |
-| **Freebuff** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | -- | ✓ |
-| **OMP** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | -- |
+The 12 standard providers convert in every ordered pair: 12 × 11 = 132
+directions. T3 Code adds 24 more: 12 `t3-to-<provider>` commands (read) and 12
+`<provider>-to-t3` commands (write, experimental). The full list is in the
+[CLI Reference](cli.md#single-session-conversion).
 
 ### Trace export
 
@@ -110,10 +105,10 @@ python -m unisessions codex-to-pi <session-id> --write
 
 ## Stats
 
-- **10 providers**: Codex, Pi, OpenCode, Claude Code, Devin, Factory, Windsurf Cascade, Grok Build, Freebuff Desktop, OMP
-- **90 conversion directions**: every provider to every other provider
+- **13 providers**: the 12 standard ones above, plus T3 Code (read, and experimental write)
+- **156 conversion directions**: 132 among the 12 standard providers, 24 with T3 Code
 - **3 trace formats**: HuggingFace STS, OpenAI, ShareGPT
-- **40 tests**: conversion shape, compaction, dry-run safety, search, traces
+- **203 tests** across 14 test modules
 - **MIT licensed**: open source, do whatever
 
 ---

@@ -1,3 +1,7 @@
+---
+description: "List, convert and resume an AI coding session in another agent in a few commands."
+---
+
 # Quick Start
 
 This guide covers listing sessions, converting one session, bulk exporting, and searching via the MCP server. All commands assume you are in the project root.
@@ -17,6 +21,9 @@ python -m unisessions list windsurf
 python -m unisessions list grok
 python -m unisessions list freebuff
 python -m unisessions list omp
+python -m unisessions list commandcode
+python -m unisessions list antigravity
+python -m unisessions list t3
 ```
 
 Output is tab-separated: provider, session ID, timestamp, message count, cwd, file path.
@@ -55,7 +62,7 @@ python -m unisessions codex-to-pi <id> --write --on-conflict overwrite
 # Generate a new session ID, preserve old file
 python -m unisessions codex-to-pi <id> --write --on-conflict fork
 
-# Overwrite only if source has changed
+# Overwrite only if the source was modified after the destination was written
 python -m unisessions codex-to-pi <id> --write --on-conflict update
 ```
 
@@ -93,12 +100,13 @@ Or with Python module syntax:
 python -m unisessions.mcp_server
 ```
 
-The server exposes four tools over stdio MCP:
+The server exposes five tools over stdio MCP:
 
-1. **`index_status`** -- check how many sessions need indexing.
-2. **`refresh_chats_index`** -- parse sessions into the FTS5 index.
-3. **`search_chats`** -- search parsed chat text.
-4. **`list_chats`** -- list sessions by provider or cwd.
+1. **`index_status`**: check how many sessions need indexing.
+2. **`refresh_chats_index`**: parse sessions into the FTS5 index.
+3. **`search_chats`**: search parsed chat text, returning messages.
+4. **`search_sessions`**: find which sessions match a topic.
+5. **`list_chats`**: list sessions by provider or cwd.
 
 Recommended workflow for low-latency search:
 
@@ -108,25 +116,14 @@ index_status  -->  refresh_chats_index  -->  search_chats (stale_policy="skip")
 
 On a 20-session corpus, cold refresh takes ~39-49 seconds. Warm search returns in ~35-40ms.
 
-## All Conversion Commands
+## Conversion Commands
 
-There are 90 single-session conversion commands, one for each ordered pair of tools:
-
-| Source | Targets |
-|---|---|
-| Codex | pi, opencode, claude, devin, factory, windsurf, grok, freebuff, omp |
-| Pi | codex, opencode, claude, devin, factory, windsurf, grok, freebuff, omp |
-| OpenCode | codex, pi, claude, devin, factory, windsurf, grok, freebuff, omp |
-| Claude | pi, codex, opencode, devin, factory, windsurf, grok, freebuff, omp |
-| Devin | pi, codex, opencode, claude, factory, windsurf, grok, freebuff, omp |
-| Factory | pi, codex, opencode, claude, devin, windsurf, grok, freebuff, omp |
-| Windsurf | pi, codex, opencode, claude, devin, factory, grok, freebuff, omp |
-| Grok | pi, codex, opencode, claude, devin, factory, windsurf, freebuff, omp |
-| Freebuff | pi, codex, opencode, claude, devin, factory, windsurf, grok, omp |
-| OMP | pi, codex, opencode, claude, devin, factory, windsurf, grok, freebuff |
+Every ordered pair of the 12 standard providers has a command, and T3 Code adds 24 more:
 
 ```bash
 python -m unisessions <source>-to-<target> <session-id> --write
 ```
+
+The provider names are `codex`, `pi`, `opencode`, `claude`, `devin`, `factory`, `windsurf`, `grok`, `freebuff`, `omp`, `commandcode`, and `antigravity`. T3 Code is `t3`. The [CLI Reference](cli.md#single-session-conversion) lists all 156 commands, and the [README](https://github.com/vibheksoni/session-export/blob/main/README.md#conversion-directions-156-in-total) has the matrix.
 
 See [CLI Reference](cli.md) for the full flag list.

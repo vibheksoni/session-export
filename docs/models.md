@@ -1,13 +1,17 @@
+---
+description: "Data models of the UniSessions Python SDK."
+---
+
 # Models
 
-Data classes in `session_sdk/models.py` represent sessions, messages, and conversion plans. All are frozen dataclasses with `slots=True` for memory efficiency.
+Data classes in `session_sdk/models.py` represent sessions, messages, tool calls, and conversion plans. All are frozen dataclasses with `slots=True` for memory efficiency.
 
 ## SessionSummary
 
 ```python
 @dataclass(frozen=True, slots=True)
 class SessionSummary:
-    provider: str          # "codex", "pi", "opencode", "claude", "devin", "factory", "windsurf"
+    provider: str          # "codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "antigravity", "omp", "commandcode", "t3"
     session_id: str        # unique session identifier
     cwd: str               # project working directory
     timestamp: str         # ISO 8601 timestamp
@@ -17,12 +21,26 @@ class SessionSummary:
 
 Returned by `store.list()` and `store.list_metadata()`. When `message_count` is -1, the summary was produced by a metadata-only scan that did not count messages.
 
+## ToolCall
+
+```python
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: JsonObject = {}
+    output: str | None = None
+    is_error: bool = False
+```
+
+A tool invocation made by an assistant message, with its recorded result if any. `MessageExtractor` fills `TextMessage.tool_calls` when the source keeps tool calls. Builders whose target format has a tool-call representation write them, and the OpenAI and ShareGPT trace builders include them.
+
 ## TextMessage
 
 ```python
 @dataclass(frozen=True, slots=True)
 class TextMessage:
-    role: str                          # "user" or "assistant"
+    role: str                          # "user", "assistant", "system", or "developer" as the source gives them
     text: str                          # message text content
     timestamp: str                     # ISO 8601 timestamp
     model: str | None = None           # model name (e.g. "gpt-4o")
@@ -30,11 +48,13 @@ class TextMessage:
     api: str | None = None             # API type (e.g. "openai-completions")
     is_compaction: bool = False        # True if this is a compaction summary
     is_contextual: bool = False        # True if this is an injected/contextual message
+    thinking: str | None = None        # model reasoning, when the source keeps it
+    tool_calls: tuple[ToolCall, ...] = ()
 ```
 
 The internal representation of a single chat message, extracted from any source format by `MessageExtractor`. Builders use the `is_compaction` and `is_contextual` flags to control emission:
 
-- `is_compaction=True`: emitted as a compaction marker in the target format.
+- `is_compaction=True`: emitted as a compaction marker in the target format (or dropped, for targets that have none; see [Data Fidelity](data-fidelity.md#compaction-summaries)).
 - `is_contextual=True`: skipped by all builders during export. SDK consumers can still inspect these messages.
 
 ## NativeSession
@@ -42,11 +62,11 @@ The internal representation of a single chat message, extracted from any source 
 ```python
 @dataclass(frozen=True, slots=True)
 class NativeSession:
-    provider: str              # "codex", "pi", "opencode", "claude", "devin", "factory", "windsurf"
+    provider: str              # provider name, as in SessionSummary
     session_id: str            # unique session identifier
     cwd: str                   # project working directory
     timestamp: str             # ISO 8601 timestamp
-    path: Path                 # filesystem path to the session file
+    path: Path                 # filesystem path to the session file (or database file)
     records: list[JsonObject]  # raw JSON records from the file
 
     def summary(self, message_count: int) -> SessionSummary: ...
@@ -77,9 +97,9 @@ The output of `converter.plan()`. Contains everything needed to write the conver
 ## Usage Example
 
 ```python
-from session_sdk.stores import CodexStore, PiStore, PiDcpStore
-from session_sdk.converters import CodexToPiConverter
-from session_sdk.paths import WindowsDefaults, SessionIdFactory
+import uuid
+
+from session_sdk import CodexStore, CodexToPiConverter, PiDcpStore, PiStore, SessionIdFactory, WindowsDefaults
 
 defaults = WindowsDefaults()
 codex = CodexStore(defaults.codex_home)
@@ -96,17 +116,16 @@ print(f"Destination: {plan.destination}")
 print(f"Records: {len(plan.records)}")
 print(f"Services: {plan.services}")
 
-# Check for changes
+# Check for changes (compares record counts with the destination)
 if converter.has_changes("01234567-89ab-cdef-0123-456789abcdef"):
     converter.write(plan, overwrite=True)
 
 # Fork with a new session ID
-import uuid
 forked_plan = converter.plan("01234567-89ab-cdef-0123-456789abcdef", target_id=str(uuid.uuid4()))
 converter.write(forked_plan, overwrite=True)
 ```
 
 ## See Also
 
-- [Converters](converters.md) -- how models are used in conversion workflows.
-- [Stores](stores.md) -- how `NativeSession` and `SessionSummary` are produced.
+- [Converters](converters.md): how models are used in conversion workflows.
+- [Stores](stores.md): how `NativeSession` and `SessionSummary` are produced.

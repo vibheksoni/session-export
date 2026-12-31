@@ -1,3 +1,7 @@
+---
+description: "Default session folders and environment variables of each AI coding agent."
+---
+
 # Paths
 
 The `session_sdk/paths.py` module provides default path resolution, session ID generation, and encoding helpers for all supported tools.
@@ -18,30 +22,29 @@ defaults = WindowsDefaults(home=Path("/custom/home"))
 
 | Property | Path | Env Override |
 |---|---|---|
-| `codex_home` | `<home>/.codex` | -- |
+| `codex_home` | `<home>/.codex` | `CODEX_HOME` |
 | `pi_home` | `<home>/.pi` | -- |
-| `pi_agent_home` | `<home>/.pi/agent` | -- |
+| `pi_agent_home` | `<home>/.pi/agent` | `PI_CODING_AGENT_DIR` |
 | `pi_dcp_home` | `<home>/.pi-dcp` | -- |
-| `opencode_data_home` | Windows: `~/.local/share/opencode` (falls back to `%APPDATA%/opencode` when missing), Linux: `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` | `OPENCODE_GLOBAL_DATA_DIR` |
+| `opencode_data_home` | `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, on every platform | `OPENCODE_GLOBAL_DATA_DIR` |
 | `claude_home` | `<home>/.claude` | `CLAUDE_CONFIG_DIR` |
-| `devin_home` | Windows: `%APPDATA%/devin`, Linux: `~/.config/devin` | `DEVIN_CONFIG_DIR` |
+| `devin_home` | Windows: `%APPDATA%/devin`, Linux/other: `$XDG_CONFIG_HOME/devin` or `~/.config/devin` | `DEVIN_CONFIG_DIR` |
 | `windsurf_home` | `<home>/.codeium/windsurf` | `WINDSURF_CONFIG_DIR` |
 | `grok_home` | `<home>/.grok` | `GROK_HOME` |
-| `freebuff_home` | `<home>/.config/freebuff-desktop` | `FREEBUFF_CONFIG_DIR` |
+| `freebuff_home` | `<home>/.config/freebuff-desktop` | the folder of `FREEBUFF_DESKTOP_STATE_PATH` |
 | `omp_agent_home` | `<home>/.omp/agent` | `PI_CONFIG_DIR`, `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `XDG_DATA_HOME` |
 | `commandcode_home` | `<home>/.commandcode` | -- (sessions live under `projects/`) |
+| `antigravity_home` | `<home>/.gemini/antigravity` | `ANTIGRAVITY_HOME` |
 | `t3_home` | `<home>/.t3` | `T3CODE_HOME` |
 | `opencode_session_dir` | `<opencode_data_home>/session-export` | -- |
 
 ### Platform Behavior
 
-`opencode_data_home` branches on `sys.platform`:
-- **Windows**: `~/.local/share/opencode` when that folder exists (the layout OpenCode itself uses), otherwise `%APPDATA%/opencode` (or `<home>/AppData/Roaming/opencode` as fallback).
-- **Linux/other**: `$XDG_DATA_HOME/opencode` (or `~/.local/share/opencode` as fallback).
+`opencode_data_home` follows OpenCode, which uses the same location on Windows, macOS and Linux. On Windows, `%APPDATA%/opencode` is used only when it exists and `~/.local/share/opencode` does not. `OPENCODE_GLOBAL_DATA_DIR` is an override of UniSessions. OpenCode itself does not read it.
 
 `claude_home` checks `CLAUDE_CONFIG_DIR` first, then falls back to `<home>/.claude`.
 
-`freebuff_home` checks `FREEBUFF_CONFIG_DIR` first, then falls back to `<home>/.config/freebuff-desktop`.
+`freebuff_home` uses the folder of `FREEBUFF_DESKTOP_STATE_PATH` first, then falls back to `<home>/.config/freebuff-desktop`.
 
 `omp_agent_home` is resolved like omp does. The default is `<home>/.omp/agent`. `PI_CONFIG_DIR` renames `.omp`. `OMP_PROFILE` (or legacy `PI_PROFILE`) selects `<home>/.omp/profiles/<name>/agent`. `PI_CODING_AGENT_DIR` overrides the agent dir when no profile is active. On Linux and macOS, `$XDG_DATA_HOME/omp` is used when that folder exists (after `omp config init-xdg`).
 
@@ -101,15 +104,26 @@ sanitize_claude_cwd("C:\\Projects\\myproject")
 
 Strips `\\?\` prefix, then replaces every non-alphanumeric character with `-`.
 
-## encode_commandcode_cwd
+Only ASCII letters and digits stay. A name over 200 characters is cut and ends in a hash of the path, as in Claude Code.
 
-Encodes a cwd path into Command Code's project folder name. The cwd is lowercased and each run of other characters becomes `-`. An empty cwd is `root`.
+## encode_commandcode_cwd
 
 ```python
 from session_sdk.paths import encode_commandcode_cwd
 
-encode_commandcode_cwd("/home/me/projects/Automate SDK")
-# --> "home-me-projects-automate-sdk"
+encode_commandcode_cwd("C:/José & Co/MyApp")
+# "c-jose-and-co-my-app"
+```
+
+Follows `@sindresorhus/slugify`, which Command Code uses: accents are dropped, words are split at capitals, and each run of other characters becomes `-`. Scripts other than Latin are not transliterated, so for such a path Command Code may use another folder.
+
+## encode_factory_cwd
+
+```python
+from session_sdk.paths import encode_factory_cwd
+
+encode_factory_cwd("C:\\Users\\me\\app.v2")
+# "-C-Users-me-app.v2"
 ```
 
 ## encode_omp_cwd
@@ -117,12 +131,14 @@ encode_commandcode_cwd("/home/me/projects/Automate SDK")
 Encodes a cwd path into OMP's session bucket name. Mirrors `getDefaultSessionDirName` in omp.
 
 ```python
+from pathlib import Path
+
 from session_sdk.paths import encode_omp_cwd
 
-encode_omp_cwd("/home/me/projects/demo-app")  # home is /home/me
+encode_omp_cwd("/home/me/projects/demo-app", home=Path("/home/me"))
 # --> "-projects-demo-app"
-encode_omp_cwd("/srv/app")
-# --> "--srv-app--"
+encode_omp_cwd("C:\\srv\\app")
+# --> "--C--srv-app--"
 ```
 
 Steps:
@@ -157,6 +173,43 @@ decode_grok_cwd_dirname("C%3A%5CProjects%5Cmyproject")
 ```
 
 URL-decodes the name; absolute paths (starting with `/` or a drive letter) are returned directly. The slug-hash fallback never decodes to an absolute path, so a `.cwd` file in the group directory is read instead.
+
+## encode_omp_cwd home and temp root
+
+`encode_omp_cwd(cwd, *, home=None, temp_root=None)` takes the home and temp directories as optional keyword arguments. The defaults are the current user's home and the Node temp root, so pass them explicitly when you encode paths for another machine.
+
+## stable_opencode_id
+
+```python
+from session_sdk.paths import stable_opencode_id
+
+stable_opencode_id("source-id", "2026-06-11T20:03:35Z")
+# --> "ses_<12-char-hex><14-char-base62>"
+```
+
+Like `opencode_id("ses", ...)`, but the random suffix is a SHA-256 hash of `seed`. The same seed and timestamp always give the same ID.
+
+## Antigravity Workspace URIs
+
+Antigravity stores a session's workspace as a JSON array of percent-encoded `file://` URIs.
+
+```python
+from session_sdk.paths import (
+    decode_antigravity_workspace_uri,
+    decode_antigravity_workspace_uris,
+    encode_antigravity_workspace_uri,
+)
+
+encode_antigravity_workspace_uri("C:\\Users\\me\\proj")
+# --> '["file:///C%3A/Users/me/proj"]'
+
+decode_antigravity_workspace_uris('["file:///C%3A/Users/me/proj"]')
+# first URI, decoded, as a filesystem path
+decode_antigravity_workspace_uri("file:///d%3A/path/proj")
+# --> "d:/path/proj"
+```
+
+`encode_antigravity_workspace_uri(cwd)` returns the JSON array for one URI. `decode_antigravity_workspace_uris(json)` decodes the first URI in the array. `decode_antigravity_workspace_uri(uri)` decodes a single URI. On Windows the drive letter is percent-encoded (`%3A`), and the leading slash is dropped.
 
 ## opencode_id
 
@@ -196,7 +249,7 @@ Converts to lowercase, replaces non-alphanumeric characters with `-`, collapses 
 from session_sdk.paths import iso_to_epoch_ms
 
 iso_to_epoch_ms("2026-06-11T20:03:35Z")
-# --> 1779907415000 (integer milliseconds)
+# --> 1781208215000 (integer milliseconds)
 ```
 
 Converts an ISO 8601 string to epoch milliseconds. Returns current time if the string is empty or unparseable.
@@ -206,7 +259,7 @@ Converts an ISO 8601 string to epoch milliseconds. Returns current time if the s
 ```python
 from session_sdk.paths import epoch_ms_to_iso
 
-epoch_ms_to_iso(1779907415000)
+epoch_ms_to_iso(1781208215000)
 # --> "2026-06-11T20:03:35.000Z"
 ```
 
@@ -231,10 +284,10 @@ Replaces `:` and `.` with `-` for filesystem-safe timestamps in Pi filenames.
 from session_sdk.paths import codex_filename_timestamp
 
 codex_filename_timestamp("2026-06-11T20:03:35.686Z")
-# --> "2026-06-11T20-03-35-686"
+# "2026-06-11T20-03-35"
 ```
 
-Same as Pi but also strips the trailing `Z`.
+Whole seconds only. Codex does not list a file whose name has a fraction.
 
 ### codex_date_parts
 

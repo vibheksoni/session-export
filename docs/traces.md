@@ -1,3 +1,7 @@
+---
+description: "Export Claude Code, Codex and other agent sessions as OpenAI fine-tuning, ShareGPT or HuggingFace trace files."
+---
+
 # Trace Export
 
 UniSessions can export any session from any supported provider into three
@@ -10,7 +14,8 @@ and training data preparation.
 
 The official HuggingFace Hub trace viewer format. JSONL with a session
 header line followed by message lines. Upload the resulting `.jsonl` to a
-HuggingFace Dataset or Storage Bucket to open it in the trace viewer.
+HuggingFace Dataset or Storage Bucket to open it in the trace viewer. Text only:
+the format has no tool events, so tool calls are left out.
 
 ```jsonl
 {"type":"session","harness":"codex","id":"abc123","cwd":"/project"}
@@ -46,8 +51,14 @@ observation turns at odd positions and gpt and function_call turns at even posit
 {"conversations":[{"from":"human","value":"Fix the bug"},{"from":"function_call","value":"{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}"},{"from":"observation","value":"a.txt"},{"from":"gpt","value":"Looking at it"}]}
 ```
 
-Leave tool calls or reasoning out with `--no-tool-calls` or `--no-thinking`. See
+Leave parts out with the [content switches](cli.md#content-switches). See
 [Options](https://github.com/vibheksoni/session-export/blob/main/README.md#options-tool-calls-and-thinking).
+
+## Compaction and Context
+
+Compaction summaries are written as `system` messages with a `[compaction summary]` prefix (`system` in ShareGPT), so they show in the trace viewer and mark context boundaries.
+
+Contextual messages (system prompts, environment info, injected instructions) are always skipped in trace output. They should not appear in training data or public traces.
 
 ## CLI Usage
 
@@ -68,36 +79,31 @@ Arguments:
 
 | Argument | Description |
 |---|---|
-| `provider` | Source provider: `codex`, `pi`, `opencode`, `claude`, `devin`, `factory`, `windsurf`, `grok`, `freebuff`, `omp` |
+| `provider` | Source provider: `codex`, `pi`, `opencode`, `claude`, `devin`, `factory`, `windsurf`, `grok`, `freebuff`, `antigravity`, `omp`, `commandcode`, `t3` |
 | `session_id` | Session ID to export |
 | `--format` | Trace format: `sts` (default), `openai`, `sharegpt` |
-| `--output`, `-o` | Output file path (required with `--write`) |
-| `--write` | Write to file instead of stdout |
+| `--output`, `-o` | Output file path |
+| `--write` | Write to the `-o` file. Without it, the trace goes to stdout, even when `-o` is given |
+| `--no-thinking` | Leave reasoning out of the trace |
+| `--no-tool-calls` | Leave tool calls and their outputs out of the trace |
 
 ### All providers supported
 
-The `to-trace` command works with all 10 providers:
+`to-trace` accepts all 13 provider names. The format is independent of the provider:
 
 ```powershell
-python -m unisessions to-trace codex <session-id> --format sts
-python -m unisessions to-trace pi <session-id> --format openai
-python -m unisessions to-trace opencode <session-id> --format sharegpt
-python -m unisessions to-trace claude <session-id> --format sts
-python -m unisessions to-trace devin <session-id> --format openai
-python -m unisessions to-trace factory <session-id> --format sharegpt
-python -m unisessions to-trace windsurf <session-id> --format sts
-python -m unisessions to-trace grok <session-id> --format sts
-python -m unisessions to-trace freebuff <session-id> --format sts
-python -m unisessions to-trace omp <session-id> --format sts
+python -m unisessions to-trace antigravity <session-id> --format openai --write -o antigravity.jsonl
+python -m unisessions to-trace commandcode <session-id> --format sharegpt --write -o commandcode.jsonl
+python -m unisessions to-trace t3 <session-id> --format sts --write -o t3.jsonl
 ```
 
 ## SDK Usage
 
 ```python
-from session_sdk import (
-    CodexStore, WindowsDefaults,
-    MessageExtractor, build_trace,
-)
+import json
+
+from session_sdk import CodexStore, WindowsDefaults, build_trace
+from session_sdk.converters import MessageExtractor
 
 defaults = WindowsDefaults()
 store = CodexStore(defaults.codex_home)
@@ -114,17 +120,17 @@ records = build_trace("openai", session, messages)
 records = build_trace("sharegpt", session, messages)
 
 # Write to JSONL file
-from session_sdk.jsonl import _dumps
-with open("trace.jsonl", "wb") as f:
+with open("trace.jsonl", "w", encoding="utf-8") as f:
     for record in records:
-        f.write(_dumps(record))
-        f.write(b"\n")
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
 ```
+
+`build_trace(format, session, messages)` accepts `"sts"`, `"openai"`, or `"sharegpt"`, listed in `TRACE_FORMATS`. Any other value raises `ValueError`.
 
 ### Direct builder usage
 
 ```python
-from session_sdk import STSTraceBuilder, OpenAITraceBuilder, ShareGPTTraceBuilder
+from session_sdk import OpenAITraceBuilder, STSTraceBuilder, ShareGPTTraceBuilder
 
 sts_records = STSTraceBuilder().build(session, messages)
 openai_records = OpenAITraceBuilder().build(session, messages)
@@ -135,18 +141,11 @@ sharegpt_records = ShareGPTTraceBuilder().build(session, messages)
 
 1. The source store loads the session in its native format.
 2. `MessageExtractor` extracts `TextMessage` objects, skipping contextual
-   messages (system prompts, environment info) and preserving compaction
-   markers.
+   messages and preserving compaction markers.
 3. The trace builder transforms `TextMessage` objects into the target
    trace format's JSON structure.
 
-Contextual messages are always skipped in trace output — they contain
-system prompts, environment configuration, and injected instructions that
-should not be included in training data or public traces.
-
-Compaction summaries are preserved as `system` role messages with a
-`[compaction summary]` prefix, making them visible in the trace viewer
-and trainable as context boundaries.
+Both the thinking and the tool-call switches apply here. The extractor drops what the options turn off, so every format sees the same history.
 
 ## HuggingFace Hub Upload
 
@@ -154,15 +153,10 @@ After generating STS-format traces, upload them to HuggingFace Hub:
 
 ```powershell
 # Install huggingface-cli
-pip install huggingface-cli
+pip install -U huggingface_hub
 
 # Upload to a dataset
-hf upload your-username/your-dataset trace.jsonl
-
-# Or use buckets for continuous sync
-hf buckets sync ~/.codex/sessions --repo your-username/your-bucket
+hf upload your-username/your-dataset trace.jsonl --repo-type dataset
 ```
 
 The Hub auto-detects the trace format and renders it in the trace viewer.
-Raw Claude Code, Codex, and Pi session files are also natively supported
-— you can upload them directly without conversion.

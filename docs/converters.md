@@ -1,6 +1,42 @@
+---
+description: "Python converters between AI coding agent session formats."
+---
+
 # Converters
 
 Converters transform sessions between formats. Each converter pairs a source store with a target store, extracts messages via `MessageExtractor`, builds target-format records via a format-specific builder, and produces a `ConversionPlan`.
+
+## Naming and Constructors
+
+Each direction has a class named `<Source>To<Target>Converter`, for example `CodexToPiConverter` or `AntigravityToClaudeConverter`. A few targets use one generic class for every source:
+
+- `ToOmpConverter` for OMP targets.
+- `ToCommandCodeConverter` for Command Code targets.
+- `ToT3Converter` for T3 Code targets (experimental).
+
+Constructor arguments depend on the target:
+
+| Target | Constructor |
+|---|---|
+| Pi | `(source_store, pi_store, dcp_store, id_factory)`. Pi needs the DCP sidecar store. |
+| Any other standard provider | `(source_store, target_store, id_factory)` |
+| OMP (`ToOmpConverter`) | `(source_store, omp_store, id_factory)` |
+| Command Code (`ToCommandCodeConverter`) | `(source_store, commandcode_store, id_factory)` |
+| T3 Code (`ToT3Converter`) | `(source_store, t3_store, id_factory, provider)`. `provider` is one of `T3_PROVIDER_DRIVERS`: `codex`, `claudeAgent`, `opencode`, `pi`, `grok`. |
+
+The source store is `T3Store` for `T3To<Target>Converter` classes. The `ToOmp`, `ToCommandCode`, and `ToT3` converters accept any source.
+
+```python
+from session_sdk import CodexStore, CodexToPiConverter, PiDcpStore, PiStore, SessionIdFactory, WindowsDefaults
+
+defaults = WindowsDefaults()
+converter = CodexToPiConverter(
+    CodexStore(defaults.codex_home),
+    PiStore(defaults.pi_agent_home),
+    PiDcpStore(defaults.pi_dcp_home),
+    SessionIdFactory(preserve_ids=True),
+)
+```
 
 ## Common Interface
 
@@ -18,7 +54,9 @@ Loads the source session, extracts text messages, builds target-format records, 
 
 ### has_changes(session_id)
 
-Fast change detection without full JSON parse. Reads the source file's head metadata (via `_read_head_meta`) to get session ID, timestamp, and cwd, then counts source file lines (for JSONL) or messages array length (for OpenCode) and compares against the destination. Returns `True` if the destination does not exist or record counts differ.
+Fast change detection without a full JSON parse. Reads the source file's head metadata (via `_read_head_meta`) to get session ID, timestamp, and cwd, then counts source file lines (for JSONL) or messages array length (for OpenCode) and compares against the destination. Returns `True` if the destination does not exist or record counts differ. The T3 converter compares message counts instead.
+
+The CLI does not call this method. Its `--on-conflict update` compares file modification times. See [CLI Reference](cli.md#change-detection).
 
 ### write(plan, overwrite=False)
 
@@ -35,527 +73,79 @@ class ConversionPlan:
     services: tuple[Path, ...]  # DCP sidecar paths (Pi targets only)
 ```
 
-## All 90 Conversion Directions
-
-### CodexToPiConverter
-
-```python
-CodexToPiConverter(codex_store, pi_store, dcp_store, id_factory)
-```
-
-Converts Codex rollout JSONL to Pi session JSONL. Writes a DCP sidecar via `dcp_store`. Uses `PiRecordBuilder` which generates sequential hex entry IDs (`f"{n:08x}"`) to guarantee uniqueness in sessions with 100K+ entries.
-
-### PiToCodexConverter
-
-```python
-PiToCodexConverter(pi_store, codex_store, id_factory)
-```
-
-Converts Pi session JSONL to Codex rollout JSONL. Uses `CodexRecordBuilder` with `model_provider="pi-import"`.
-
-### CodexToOpenCodeConverter
-
-```python
-CodexToOpenCodeConverter(codex_store, opencode_store, id_factory)
-```
-
-Converts Codex rollout JSONL to OpenCode export JSON. Uses `OpenCodeExportBuilder` which generates OpenCode-style descending session IDs via `opencode_id("ses", timestamp)`.
-
-### PiToOpenCodeConverter
-
-```python
-PiToOpenCodeConverter(pi_store, opencode_store, id_factory)
-```
-
-Converts Pi session JSONL to OpenCode export JSON.
-
-### OpenCodeToCodexConverter
-
-```python
-OpenCodeToCodexConverter(opencode_store, codex_store, id_factory)
-```
-
-Converts OpenCode export JSON to Codex rollout JSONL. Uses `CodexRecordBuilder` with `model_provider="opencode-import"`.
-
-### OpenCodeToPiConverter
-
-```python
-OpenCodeToPiConverter(opencode_store, pi_store, dcp_store, id_factory)
-```
-
-Converts OpenCode export JSON to Pi session JSONL. Writes a DCP sidecar.
-
-### ClaudeToPiConverter
-
-```python
-ClaudeToPiConverter(claude_store, pi_store, dcp_store, id_factory)
-```
-
-Converts Claude Code session JSONL to Pi session JSONL. Writes a DCP sidecar.
-
-### PiToClaudeConverter
-
-```python
-PiToClaudeConverter(pi_store, claude_store, id_factory)
-```
-
-Converts Pi session JSONL to Claude Code session JSONL. Uses `ClaudeRecordBuilder`.
-
-### ClaudeToCodexConverter
-
-```python
-ClaudeToCodexConverter(claude_store, codex_store, id_factory)
-```
-
-Converts Claude Code session JSONL to Codex rollout JSONL. Uses `CodexRecordBuilder` with `model_provider="claude-import"`.
-
-### CodexToClaudeConverter
-
-```python
-CodexToClaudeConverter(codex_store, claude_store, id_factory)
-```
-
-Converts Codex rollout JSONL to Claude Code session JSONL. Uses `ClaudeRecordBuilder`.
-
-### ClaudeToOpenCodeConverter
-
-```python
-ClaudeToOpenCodeConverter(claude_store, opencode_store, id_factory)
-```
-
-Converts Claude Code session JSONL to OpenCode export JSON.
-
-### OpenCodeToClaudeConverter
-
-```python
-OpenCodeToClaudeConverter(opencode_store, claude_store, id_factory)
-```
-
-Converts OpenCode export JSON to Claude Code session JSONL.
-
-### WindsurfToPiConverter
-
-```python
-WindsurfToPiConverter(windsurf_store, pi_store, dcp_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Pi session JSONL. Decrypts the source `.pb` file, extracts text messages via `MessageExtractor.from_windsurf`, and writes a DCP sidecar.
-
-### PiToWindsurfConverter
-
-```python
-PiToWindsurfConverter(pi_store, windsurf_store, id_factory)
-```
-
-Converts Pi session JSONL to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder` to build protobuf steps and encrypt with AES-256-GCM.
-
-### WindsurfToCodexConverter
-
-```python
-WindsurfToCodexConverter(windsurf_store, codex_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Codex rollout JSONL. Uses `CodexRecordBuilder` with `model_provider="windsurf-import"`.
-
-### CodexToWindsurfConverter
-
-```python
-CodexToWindsurfConverter(codex_store, windsurf_store, id_factory)
-```
-
-Converts Codex rollout JSONL to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToOpenCodeConverter
-
-```python
-WindsurfToOpenCodeConverter(windsurf_store, opencode_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to OpenCode export JSON.
-
-### OpenCodeToWindsurfConverter
-
-```python
-OpenCodeToWindsurfConverter(opencode_store, windsurf_store, id_factory)
-```
-
-Converts OpenCode export JSON to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToClaudeConverter
-
-```python
-WindsurfToClaudeConverter(windsurf_store, claude_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Claude Code session JSONL. Uses `ClaudeRecordBuilder`.
-
-### ClaudeToWindsurfConverter
-
-```python
-ClaudeToWindsurfConverter(claude_store, windsurf_store, id_factory)
-```
-
-Converts Claude Code session JSONL to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToDevinConverter
-
-```python
-WindsurfToDevinConverter(windsurf_store, devin_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Devin ATIF transcript JSON.
-
-### DevinToWindsurfConverter
-
-```python
-DevinToWindsurfConverter(devin_store, windsurf_store, id_factory)
-```
-
-Converts Devin ATIF transcript JSON to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToFactoryConverter
-
-```python
-WindsurfToFactoryConverter(windsurf_store, factory_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Factory JSONL transcript.
-
-### FactoryToWindsurfConverter
-
-```python
-FactoryToWindsurfConverter(factory_store, windsurf_store, id_factory)
-```
-
-Converts Factory JSONL transcript to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### GrokToPiConverter
-
-```python
-GrokToPiConverter(grok_store, pi_store, dcp_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Pi session JSONL. Extracts text via `MessageExtractor.from_grok` and writes a DCP sidecar.
-
-### PiToGrokConverter
-
-```python
-PiToGrokConverter(pi_store, grok_store, id_factory)
-```
-
-Converts Pi session JSONL to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToCodexConverter
-
-```python
-GrokToCodexConverter(grok_store, codex_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Codex rollout JSONL. Uses `CodexRecordBuilder` (default `model_provider="session-export-import"`).
-
-### CodexToGrokConverter
-
-```python
-CodexToGrokConverter(codex_store, grok_store, id_factory)
-```
-
-Converts Codex rollout JSONL to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToOpenCodeConverter
-
-```python
-GrokToOpenCodeConverter(grok_store, opencode_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to OpenCode export JSON.
-
-### OpenCodeToGrokConverter
-
-```python
-OpenCodeToGrokConverter(opencode_store, grok_store, id_factory)
-```
-
-Converts OpenCode export JSON to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToClaudeConverter
-
-```python
-GrokToClaudeConverter(grok_store, claude_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Claude Code session JSONL. Uses `ClaudeRecordBuilder`.
-
-### ClaudeToGrokConverter
-
-```python
-ClaudeToGrokConverter(claude_store, grok_store, id_factory)
-```
-
-Converts Claude Code session JSONL to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToDevinConverter
-
-```python
-GrokToDevinConverter(grok_store, devin_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Devin ATIF transcript JSON.
-
-### DevinToGrokConverter
-
-```python
-DevinToGrokConverter(devin_store, grok_store, id_factory)
-```
-
-Converts Devin ATIF transcript JSON to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToFactoryConverter
-
-```python
-GrokToFactoryConverter(grok_store, factory_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Factory JSONL transcript.
-
-### FactoryToGrokConverter
-
-```python
-FactoryToGrokConverter(factory_store, grok_store, id_factory)
-```
-
-Converts Factory JSONL transcript to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToWindsurfConverter
-
-```python
-GrokToWindsurfConverter(grok_store, windsurf_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToGrokConverter
-
-```python
-WindsurfToGrokConverter(windsurf_store, grok_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### FreebuffToPiConverter
-
-```python
-FreebuffToPiConverter(freebuff_store, pi_store, dcp_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Pi session JSONL. Extracts text via `MessageExtractor.from_freebuff` (only `text` parts) and writes a DCP sidecar.
-
-### PiToFreebuffConverter
-
-```python
-PiToFreebuffConverter(pi_store, freebuff_store, id_factory)
-```
-
-Converts Pi session JSONL to a Freebuff Desktop project DB (`desktop-v2.db` + `project.json`). Uses `FreebuffRecordBuilder`.
-
-### FreebuffToCodexConverter
-
-```python
-FreebuffToCodexConverter(freebuff_store, codex_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Codex rollout JSONL. Uses `CodexRecordBuilder` (default `model_provider="session-export-import"`).
-
-### CodexToFreebuffConverter
-
-```python
-CodexToFreebuffConverter(codex_store, freebuff_store, id_factory)
-```
-
-Converts Codex rollout JSONL to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToOpenCodeConverter
-
-```python
-FreebuffToOpenCodeConverter(freebuff_store, opencode_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to OpenCode export JSON.
-
-### OpenCodeToFreebuffConverter
-
-```python
-OpenCodeToFreebuffConverter(opencode_store, freebuff_store, id_factory)
-```
-
-Converts OpenCode export JSON to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToClaudeConverter
-
-```python
-FreebuffToClaudeConverter(freebuff_store, claude_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Claude Code session JSONL. Uses `ClaudeRecordBuilder`.
-
-### ClaudeToFreebuffConverter
-
-```python
-ClaudeToFreebuffConverter(claude_store, freebuff_store, id_factory)
-```
-
-Converts Claude Code session JSONL to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToDevinConverter
-
-```python
-FreebuffToDevinConverter(freebuff_store, devin_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Devin ATIF transcript JSON.
-
-### DevinToFreebuffConverter
-
-```python
-DevinToFreebuffConverter(devin_store, freebuff_store, id_factory)
-```
-
-Converts Devin ATIF transcript JSON to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToFactoryConverter
-
-```python
-FreebuffToFactoryConverter(freebuff_store, factory_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Factory JSONL transcript.
-
-### FactoryToFreebuffConverter
-
-```python
-FactoryToFreebuffConverter(factory_store, freebuff_store, id_factory)
-```
-
-Converts Factory JSONL transcript to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToWindsurfConverter
-
-```python
-FreebuffToWindsurfConverter(freebuff_store, windsurf_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Windsurf Cascade encrypted protobuf. Uses `WindsurfRecordBuilder`.
-
-### WindsurfToFreebuffConverter
-
-```python
-WindsurfToFreebuffConverter(windsurf_store, freebuff_store, id_factory)
-```
-
-Converts Windsurf Cascade encrypted protobuf to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### FreebuffToGrokConverter
-
-```python
-FreebuffToGrokConverter(freebuff_store, grok_store, id_factory)
-```
-
-Converts Freebuff Desktop per-project SQLite sessions to Grok Build ACP `updates.jsonl` + `summary.json`. Uses `GrokRecordBuilder`.
-
-### GrokToFreebuffConverter
-
-```python
-GrokToFreebuffConverter(grok_store, freebuff_store, id_factory)
-```
-
-Converts Grok Build ACP session directories to a Freebuff Desktop project DB. Uses `FreebuffRecordBuilder`.
-
-### OmpToPiConverter
-
-```python
-OmpToPiConverter(omp_store, pi_store, dcp_store, id_factory)
-```
-
-Converts OMP session JSONL to Pi session JSONL. Extracts text via `MessageExtractor.from_omp` (active branch only) and writes a DCP sidecar.
-
-### OmpToCodexConverter, OmpToOpenCodeConverter, OmpToClaudeConverter, OmpToDevinConverter, OmpToFactoryConverter, OmpToWindsurfConverter, OmpToGrokConverter, OmpToFreebuffConverter
-
-```python
-OmpToCodexConverter(omp_store, codex_store, id_factory)
-OmpToOpenCodeConverter(omp_store, opencode_store, id_factory)
-OmpToClaudeConverter(omp_store, claude_store, id_factory)
-OmpToDevinConverter(omp_store, devin_store, id_factory)
-OmpToFactoryConverter(omp_store, factory_store, id_factory)
-OmpToWindsurfConverter(omp_store, windsurf_store, id_factory)
-OmpToGrokConverter(omp_store, grok_store, id_factory)
-OmpToFreebuffConverter(omp_store, freebuff_store, id_factory)
-```
-
-Convert OMP session JSONL to each target format with that target's record builder.
-
-These converters share source-agnostic base classes with the T3-to-X converters. T3 behavior is unchanged.
-
-### ToOmpConverter
-
-```python
-ToOmpConverter(source_store, omp_store, id_factory)
-```
-
-Converts a session from any source store (Codex, Pi, OpenCode, Claude, Devin, Factory, Windsurf, Grok, Freebuff, T3) to OMP session JSONL. Uses `OmpRecordBuilder`. Every `<provider>-to-omp` command uses it.
-
-## Conversion Matrix
-
-| Source \ Target | Codex | Pi | OpenCode | Claude | Devin | Factory | Windsurf | Grok | Freebuff | OMP |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **Codex** | -- | CodexToPi | CodexToOpenCode | CodexToClaude | CodexToDevin | CodexToFactory | CodexToWindsurf | CodexToGrok | CodexToFreebuff | ToOmp |
-| **Pi** | PiToCodex | -- | PiToOpenCode | PiToClaude | PiToDevin | PiToFactory | PiToWindsurf | PiToGrok | PiToFreebuff | ToOmp |
-| **OpenCode** | OpenCodeToCodex | OpenCodeToPi | -- | OpenCodeToClaude | OpenCodeToDevin | OpenCodeToFactory | OpenCodeToWindsurf | OpenCodeToGrok | OpenCodeToFreebuff | ToOmp |
-| **Claude** | ClaudeToCodex | ClaudeToPi | ClaudeToOpenCode | -- | ClaudeToDevin | ClaudeToFactory | ClaudeToWindsurf | ClaudeToGrok | ClaudeToFreebuff | ToOmp |
-| **Devin** | DevinToCodex | DevinToPi | DevinToOpenCode | DevinToClaude | -- | DevinToFactory | DevinToWindsurf | DevinToGrok | DevinToFreebuff | ToOmp |
-| **Factory** | FactoryToCodex | FactoryToPi | FactoryToOpenCode | FactoryToClaude | FactoryToDevin | -- | FactoryToWindsurf | FactoryToGrok | FactoryToFreebuff | ToOmp |
-| **Windsurf** | WindsurfToCodex | WindsurfToPi | WindsurfToOpenCode | WindsurfToClaude | WindsurfToDevin | WindsurfToFactory | -- | WindsurfToGrok | WindsurfToFreebuff | ToOmp |
-| **Grok** | GrokToCodex | GrokToPi | GrokToOpenCode | GrokToClaude | GrokToDevin | GrokToFactory | GrokToWindsurf | -- | GrokToFreebuff | ToOmp |
-| **Freebuff** | FreebuffToCodex | FreebuffToPi | FreebuffToOpenCode | FreebuffToClaude | FreebuffToDevin | FreebuffToFactory | FreebuffToWindsurf | FreebuffToGrok | -- | ToOmp |
-| **OMP** | OmpToCodex | OmpToPi | OmpToOpenCode | OmpToClaude | OmpToDevin | OmpToFactory | OmpToWindsurf | OmpToGrok | OmpToFreebuff | -- |
+## Converter Matrix
+
+Each cell is the converter class for that pair, shown without the `Converter` suffix. `ToOmp` and `ToCommandCode` are the generic classes described above. The 12 standard providers have 132 converters. The T3 converters (`T3To<Target>` and `ToT3`) are listed under [T3 Code](#t3-code-converters).
+
+| Source \ Target | Pi | Codex | OpenCode | Claude | Devin | Factory | Windsurf | Grok | Freebuff | OMP | Command Code | Antigravity |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **Codex** | CodexToPi | -- | CodexToOpenCode | CodexToClaude | CodexToDevin | CodexToFactory | CodexToWindsurf | CodexToGrok | CodexToFreebuff | ToOmp | ToCommandCode | CodexToAntigravity |
+| **Pi** | -- | PiToCodex | PiToOpenCode | PiToClaude | PiToDevin | PiToFactory | PiToWindsurf | PiToGrok | PiToFreebuff | ToOmp | ToCommandCode | PiToAntigravity |
+| **OpenCode** | OpenCodeToPi | OpenCodeToCodex | -- | OpenCodeToClaude | OpenCodeToDevin | OpenCodeToFactory | OpenCodeToWindsurf | OpenCodeToGrok | OpenCodeToFreebuff | ToOmp | ToCommandCode | OpenCodeToAntigravity |
+| **Claude** | ClaudeToPi | ClaudeToCodex | ClaudeToOpenCode | -- | ClaudeToDevin | ClaudeToFactory | ClaudeToWindsurf | ClaudeToGrok | ClaudeToFreebuff | ToOmp | ToCommandCode | ClaudeToAntigravity |
+| **Devin** | DevinToPi | DevinToCodex | DevinToOpenCode | DevinToClaude | -- | DevinToFactory | DevinToWindsurf | DevinToGrok | DevinToFreebuff | ToOmp | ToCommandCode | DevinToAntigravity |
+| **Factory** | FactoryToPi | FactoryToCodex | FactoryToOpenCode | FactoryToClaude | FactoryToDevin | -- | FactoryToWindsurf | FactoryToGrok | FactoryToFreebuff | ToOmp | ToCommandCode | FactoryToAntigravity |
+| **Windsurf** | WindsurfToPi | WindsurfToCodex | WindsurfToOpenCode | WindsurfToClaude | WindsurfToDevin | WindsurfToFactory | -- | WindsurfToGrok | WindsurfToFreebuff | ToOmp | ToCommandCode | WindsurfToAntigravity |
+| **Grok** | GrokToPi | GrokToCodex | GrokToOpenCode | GrokToClaude | GrokToDevin | GrokToFactory | GrokToWindsurf | -- | GrokToFreebuff | ToOmp | ToCommandCode | GrokToAntigravity |
+| **Freebuff** | FreebuffToPi | FreebuffToCodex | FreebuffToOpenCode | FreebuffToClaude | FreebuffToDevin | FreebuffToFactory | FreebuffToWindsurf | FreebuffToGrok | -- | ToOmp | ToCommandCode | FreebuffToAntigravity |
+| **OMP** | OmpToPi | OmpToCodex | OmpToOpenCode | OmpToClaude | OmpToDevin | OmpToFactory | OmpToWindsurf | OmpToGrok | OmpToFreebuff | -- | ToCommandCode | OmpToAntigravity |
+| **Command Code** | CommandCodeToPi | CommandCodeToCodex | CommandCodeToOpenCode | CommandCodeToClaude | CommandCodeToDevin | CommandCodeToFactory | CommandCodeToWindsurf | CommandCodeToGrok | CommandCodeToFreebuff | ToOmp | -- | CommandCodeToAntigravity |
+| **Antigravity** | AntigravityToPi | AntigravityToCodex | AntigravityToOpenCode | AntigravityToClaude | AntigravityToDevin | AntigravityToFactory | AntigravityToWindsurf | AntigravityToGrok | AntigravityToFreebuff | ToOmp | ToCommandCode | -- |
+
+### T3 Code converters
+
+- `T3To<Target>Converter` for the 12 reads: `T3ToPiConverter`, `T3ToCodexConverter`, ..., `T3ToAntigravityConverter`. Each takes `(t3_store, target_store, id_factory)` (`(t3_store, pi_store, dcp_store, id_factory)` for Pi).
+- `ToT3Converter(source_store, t3_store, id_factory, provider)` for the 12 experimental writes. It writes into a new T3 home only. See [Stores](stores.md#writing-into-t3-experimental).
 
 ## MessageExtractor
 
-All converters share a single `MessageExtractor` instance that extracts `TextMessage` objects from any source format:
+All converters share a single `MessageExtractor` instance that extracts `TextMessage` objects from any source format. `from_session(session)` dispatches on `session.provider`.
 
 | Method | Source Format |
 |---|---|
 | `from_codex(session)` | Codex rollout JSONL (old flat + new wrapped) |
 | `from_pi(session)` | Pi session JSONL |
+| `from_omp(session)` | OMP session JSONL (active branch only; see [Stores](stores.md#reading)) |
+| `from_commandcode(session)` | Command Code JSONL, versions 1 to 3 (active branch) |
 | `from_opencode(session)` | OpenCode export JSON |
 | `from_claude(session)` | Claude Code session JSONL |
+| `from_devin(session)` | Devin ATIF transcript JSON |
+| `from_factory(session)` | Factory JSONL transcript |
 | `from_windsurf(session)` | Windsurf Cascade encrypted protobuf |
 | `from_grok(session)` | Grok Build ACP `updates.jsonl` (streamed chunks grouped by `messageId`) |
 | `from_freebuff(session)` | Freebuff Desktop per-project SQLite (`threads` + `messages` rows; only `kind="text"` parts) |
-| `from_omp(session)` | OMP session JSONL (active branch only; see [Stores](stores.md#reading)) |
+| `from_antigravity(session)` | Antigravity transcript JSONL (`brain/<id>/.system_generated/logs/transcript.jsonl`) |
+| `from_t3(session)` | T3 Code thread rows |
+| `from_session(session)` | Dispatches to one of the above by `session.provider` |
 
 ### Role Mapping
 
-Pi has no `system` role and silently drops `system` messages from LLM context. The extractor maps:
-
-- `developer` -> `user`
-- `system` -> `user`
+The extractor maps `developer` and `system` to `user` (`MessageExtractor._ROLE_MAP`). Pi has no `system` role and drops such messages from its LLM context, so mapping them to `user` keeps them visible.
 
 ### Contextual Message Detection
 
-Codex injects contextual messages (developer permissions, AGENTS.md instructions, environment context, skills, plugins). The extractor detects these via `_CONTEXTUAL_MARKERS` (19+ known patterns) and marks them with `is_contextual=True`. Builders skip contextual messages during export to prevent payload overflow in target tools.
+Codex injects contextual messages (developer permissions, AGENTS.md instructions, environment context, skills, plugins). The extractor detects them with 25 marker patterns (`MessageExtractor._CONTEXTUAL_MARKERS`) and marks them `is_contextual=True`. Devin and Windsurf have their own marker sets. Builders skip contextual messages during export to prevent payload overflow in target tools.
 
 ### Compaction Extraction
+
+These sources set `is_compaction=True` on the summary they read:
 
 | Source | Detection |
 |---|---|
 | Codex | `compacted` records with `payload.message` as summary text. `replacement_history` items also extracted. |
 | Pi | `compaction` entries with `summary` field. |
+| OMP | `compaction` entries with `summary` field on the active branch. |
+| Command Code | `compaction` entries, and user messages flagged `isSummary`. |
 | OpenCode | Assistant messages with `summary=True`. `CompactionPart` entries filtered. |
 | Claude | `system` records with `subtype="compact_boundary"` or messages with `isCompactSummary=True`. |
 | Windsurf | Checkpoint steps (field 30) in `CortexTrajectory` protobuf. |
-| Grok | Compaction summaries import as `user_message_chunk` envelopes (kept readable in Grok's TUI). |
-| OMP | `compaction` entries with `summary` field on the active branch. |
+| Antigravity | `CHECKPOINT` rows whose content starts with `# Resuming from a compaction`. |
+
+Devin, Factory, Grok, Freebuff, and T3 extractors do not set the compaction flag when they read. Their transcripts are read as plain messages. For how each target writes compaction, see [Data Fidelity](data-fidelity.md#compaction-summaries).
 
 ## Record Builders
+
+Each target has a record builder that turns `TextMessage` rows into the target's records. Builders are used by the converters and are exported from `session_sdk.converters`.
 
 ### PiRecordBuilder
 
@@ -588,6 +178,11 @@ Builds Claude Code session JSONL with:
 - Compaction as `system` record with `subtype="compact_boundary"`
 - UUID v4 for entry IDs
 
+### DevinRecordBuilder and FactoryRecordBuilder
+
+- `DevinRecordBuilder` builds an ATIF transcript. A compaction becomes a `system` step with `extra.compaction`.
+- `FactoryRecordBuilder` builds a JSONL transcript with a session header, and writes thinking blocks in the Claude Code shape. Compaction messages are skipped.
+
 ### WindsurfRecordBuilder
 
 Builds Windsurf Cascade encrypted protobuf `.pb` files with:
@@ -602,7 +197,7 @@ Builds Windsurf Cascade encrypted protobuf `.pb` files with:
 
 Builds Grok Build ACP session records with:
 - One `session/update` envelope per message (`{timestamp, method, params: {sessionId, update}}`)
-- Full-text `ContentChunk` payloads (`content: {type: "text", text}`) — no chunk splitting needed for import
+- Full-text `ContentChunk` payloads (`content: {type: "text", text}`), with no chunk splitting needed for import
 - A leading `{"_summary": {...}}` marker record carrying flattened metadata that `GrokStore.write` turns into `summary.json`
 - Compaction summaries imported as `user_message_chunk` so the conversation stays readable in Grok's TUI
 
@@ -623,9 +218,31 @@ Builds OMP session JSONL with:
 - Source provider/model/api on assistant messages when known (else `session-export` / `imported` / `openai-completions`); zero token usage
 - A final `custom` entry `foreign_session_import` recording the source
 
+### CommandCodeRecordBuilder
+
+Builds Command Code version 3 JSONL with:
+- A `session` header, a `session_info` entry with the title, and a `model_change` entry when the model has a provider prefix
+- One `message` entry per turn. Assistant turns hold `thinking`, `text`, and `tool_use` blocks. Tool results follow as one user message of `tool_result` blocks
+- Compaction as a `compaction` entry whose `firstKeptEntryId` is its own id
+- A final `custom` entry `foreign_session_import` recording the source
+
+### AntigravityRecordBuilder
+
+Builds Antigravity transcript rows, preceded by a `{"_summary": {...}}` record that `AntigravityStore.write` uses for the `conversation_summaries.db` row:
+- `USER_INPUT` rows for user messages, and `PLANNER_RESPONSE` rows for assistant messages, with `thinking` and `tool_calls` when present, and one result row per call
+- `CHECKPOINT` rows for compaction summaries, starting with `# Resuming from a compaction`
+- Tool calls are not written
+- The constructor's `model` argument is the default model name for rows that have none
+
+The authoritative `conversations/<id>.db` protobuf is not produced. See [Stores](stores.md#antigravitystore).
+
+### T3RecordBuilder
+
+Builds the thread records for a T3 Code legacy database. It takes the T3 `provider` name (`codex`, `claudeAgent`, `opencode`, `pi`, or `grok`). Reasoning, tool calls and outputs are written as text, because T3 imports only messages. Compaction summaries become assistant messages.
+
 ## See Also
 
-- [Models](models.md) -- `ConversionPlan`, `TextMessage`, `NativeSession`.
-- [Stores](stores.md) -- source and target store classes.
-- [CLI Reference](cli.md) -- how converters are invoked from the command line.
-- [Trace Export](traces.md) -- trace format builders that consume the same TextMessage stream.
+- [Models](models.md): `ConversionPlan`, `TextMessage`, `NativeSession`.
+- [Stores](stores.md): source and target store classes.
+- [CLI Reference](cli.md): how converters are invoked from the command line.
+- [Trace Export](traces.md): trace format builders that consume the same TextMessage stream.

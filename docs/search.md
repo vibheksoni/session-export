@@ -1,3 +1,7 @@
+---
+description: "Full-text search over AI coding sessions from Python, with SQLite FTS5."
+---
+
 # Search
 
 The search module provides full-text search across all session providers using a SQLite FTS5 index. It parses session files into `TextMessage` rows, indexes them, and supports literal, regex, all-keywords, and any-keywords matching with role and message-type filters.
@@ -7,31 +11,40 @@ The search module provides full-text search across all session providers using a
 The high-level search API that coordinates stores, the FTS5 index, and message extraction.
 
 ```python
-from session_sdk.search import SessionSearchEngine
-from session_sdk.stores import CodexStore, PiStore, OpenCodeStore, ClaudeStore, DevinStore, FactoryStore, WindsurfStore, GrokStore, FreebuffStore, OmpStore
-from session_sdk.paths import WindowsDefaults
+from pathlib import Path
+
+from session_sdk import (
+    AntigravityStore, ClaudeStore, CodexStore, CommandCodeStore, DevinStore, FactoryStore,
+    FreebuffStore, GrokStore, OmpStore, OpenCodeStore, PiStore, SessionSearchEngine,
+    T3Store, WindowsDefaults, WindsurfStore,
+)
 
 defaults = WindowsDefaults()
 engine = SessionSearchEngine(
-    codex=CodexStore(defaults.codex_home),
-    pi=PiStore(defaults.pi_agent_home),
-    opencode=OpenCodeStore(defaults.opencode_data_home),
+    CodexStore(defaults.codex_home),          # required
+    PiStore(defaults.pi_agent_home),          # required
+    OpenCodeStore(defaults.opencode_data_home),  # required
+    index_path=Path("/custom/search.sqlite"),  # None (default) = in-memory index
     claude=ClaudeStore(defaults.claude_home),
     devin=DevinStore(defaults.devin_home),
     factory=FactoryStore(defaults.factory_home),
     windsurf=WindsurfStore(defaults.windsurf_home),
     grok=GrokStore(defaults.grok_home),
     freebuff=FreebuffStore(defaults.freebuff_home),
+    antigravity=AntigravityStore(defaults.antigravity_home),
+    t3=T3Store(defaults.t3_home),
     omp=OmpStore(defaults.omp_agent_home),
-    index_path=Path("/custom/search.sqlite"),  # None = in-memory
+    commandcode=CommandCodeStore(defaults.commandcode_home),
 )
 ```
+
+Only the stores you pass are searched. `codex`, `pi`, and `opencode` are positional and required. Every other store is an optional keyword argument. A `provider=` value with no store raises `ValueError`.
 
 ### list_chats
 
 ```python
 engine.list_chats(
-    provider="all",        # "all", "codex", "pi", "opencode", "claude", "devin", "factory", "windsurf", "grok", "freebuff", "omp"
+    provider="all",        # "all" or a provider name, see below
     cwd=None,              # filter by project path
     cwd_match="exact",     # "exact", "contains", "prefix"
     limit=100,
@@ -39,7 +52,9 @@ engine.list_chats(
 ) -> list[dict[str, object]]
 ```
 
-Lists chat sessions across one or all providers. Returns dicts with `provider`, `session_id`, `cwd`, `timestamp`, `path`, and `message_count`.
+Lists chat sessions across one or all providers, newest first. Returns dicts with `provider`, `session_id`, `cwd`, `timestamp`, `path`, and `message_count`.
+
+Provider names: `all`, `codex`, `pi`, `opencode`, `claude`, `devin`, `factory`, `windsurf`, `grok`, `freebuff`, `antigravity`, `omp`, `commandcode`, `t3`.
 
 ### index_status
 
@@ -75,12 +90,12 @@ engine.refresh_index(
     cwd=None,
     cwd_match="exact",
     workers=1,
-    max_refresh_sessions=None,  # guardrail: raise if exceeded
-    max_refresh_bytes=None,     # guardrail: raise if exceeded
+    max_refresh_sessions=None,  # guardrail: raise ValueError if exceeded
+    max_refresh_bytes=None,     # guardrail: raise ValueError if exceeded
 ) -> dict[str, int]
 ```
 
-Parses stale/missing sessions into the FTS5 index. Returns a dict mapping provider names to the number of sessions indexed, plus a `total` key.
+Parses stale/missing sessions into the FTS5 index. Returns a dict mapping provider names to the number of sessions indexed, plus a `total` key. A session that cannot be parsed is skipped and recorded in `SessionSearchIndex.failures`.
 
 ### search
 
@@ -106,13 +121,13 @@ engine.search(
     after=None,               # ISO timestamp lower bound
     before=None,              # ISO timestamp upper bound
     workers=1,
-    stale_policy="skip",     # "refresh", "skip", "error"
+    stale_policy="skip",      # "refresh", "skip", "error"
     max_refresh_sessions=None,
     max_refresh_bytes=None,
 ) -> dict[str, object]
 ```
 
-Returns a structured response with `search_metadata` (total_matches, returned, deduplicated, sessions_searched, messages_searched, truncated) and a `results` array. Each result has `rank`, `relevance_score`, `provider`, `session_id`, `timestamp`, `role`, `message_type`, `snippet`, `duplicate_count`, `first_seen`, and `match_positions`.
+Returns a structured response with `search_metadata` (total_matches, returned, deduplicated, sessions_searched, messages_searched, truncated) and a `results` array. Each result is `ChatSearchResult.as_dict()`: `rank`, `relevance_score`, `provider`, `session_id`, `timestamp`, `role`, `message_type`, `snippet`, `duplicate_count`, `first_seen`, and `match_positions`.
 
 ### raw_search_rows
 
@@ -157,6 +172,8 @@ engine.search_sessions(
     before=None,
     workers=1,
     stale_policy="skip",
+    max_refresh_sessions=None,
+    max_refresh_bytes=None,
 ) -> list[dict[str, object]]
 ```
 
@@ -184,9 +201,16 @@ class ChatSearchResult:
     role: str
     message_type: str        # "message", "compaction", or "contextual"
     snippet: str
+    relevance_score: float = 0.0
+    rank: int = 0
+    duplicate_count: int = 1
+    first_seen: str | None = None
+    match_positions: list[list[int]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]: ...
 ```
+
+`as_dict()` returns the fields the MCP tools expose: `rank`, `relevance_score`, `provider`, `session_id`, `timestamp`, `role`, `message_type`, `snippet`, `duplicate_count`, `first_seen`, and `match_positions`. It leaves out `cwd`, `path`, and `message_index`.
 
 ## StalePolicy
 
@@ -212,14 +236,20 @@ Controls how the search engine handles sessions whose files have changed since i
 The low-level FTS5 index manager. `SessionSearchEngine` wraps this for controlled application defaults, but SDK users can call `raw_search_rows()` or `build_fts_query()` directly when they need custom search behavior.
 
 ```python
-from session_sdk.search import SessionSearchIndex
+from pathlib import Path
+
+from session_sdk import SessionSearchIndex
 
 index = SessionSearchIndex(Path("/path/to/search.sqlite"))
 # or in-memory:
 index = SessionSearchIndex(None)
 ```
 
+`SessionSearchIndex.failures` lists sessions that could not be parsed during the last refresh, as `"path: error"` strings.
+
 ### Schema
+
+The current schema version is 2 (`SessionSearchIndex.SCHEMA_VERSION`). A version 1 database is dropped and rebuilt on the next refresh.
 
 ```sql
 CREATE TABLE sessions (
@@ -233,22 +263,29 @@ CREATE TABLE sessions (
     message_count INTEGER NOT NULL
 );
 
-CREATE VIRTUAL TABLE messages_fts USING fts5(
-    provider UNINDEXED,
-    session_id UNINDEXED,
-    path UNINDEXED,
-    cwd UNINDEXED,
-    timestamp UNINDEXED,
-    message_index UNINDEXED,
-    role UNINDEXED,
-    message_type UNINDEXED,
-    text,
-    tokenize='unicode61'
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    message_index INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    text TEXT NOT NULL
 );
 
+-- External-content FTS5 index over messages.text, kept in sync by triggers.
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    text,
+    content='messages',
+    content_rowid='id',
+    tokenize='unicode61'
+);
 ```
 
-Uses WAL journal mode with `PRAGMA synchronous=NORMAL` for balanced durability and speed.
+Uses WAL journal mode with `PRAGMA synchronous=NORMAL` for balanced durability and speed. Replacing one session deletes its rows by an indexed `path` lookup.
 
 ## Performance
 
@@ -262,15 +299,15 @@ High worker counts should be opt-in for refresh only. Huge sessions (700MB+) can
 
 ## Default Index Path
 
-When `index_path` is not specified, the MCP server uses:
+The SDK engine uses an in-memory index unless you pass `index_path`. The MCP server uses a file:
 
 ```
-%LOCALAPPDATA%/unisessions/search.sqlite
+%LOCALAPPDATA%\unisessions\search.sqlite
 ```
 
-Override with the `UNISESSIONS_SEARCH_INDEX` environment variable.
+Override it with the `UNISESSIONS_SEARCH_INDEX` environment variable. See [MCP Server](mcp-server.md#environment-variables).
 
 ## See Also
 
-- [MCP Server](mcp-server.md) -- exposes the search engine as MCP tools.
-- [Models](models.md) -- `TextMessage` rows that are indexed.
+- [MCP Server](mcp-server.md): exposes the search engine as MCP tools.
+- [Models](models.md): `TextMessage` rows that are indexed.

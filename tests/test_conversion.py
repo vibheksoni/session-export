@@ -210,7 +210,7 @@ class ConversionTests(unittest.TestCase):
                 SessionIdFactory(),
             ).plan(session_id)
 
-            self.assertIn("rollout-2026-06-28T04-20-31-629", plan.destination.name)
+            self.assertIn("rollout-2026-06-28T04-20-31-019f0c75", plan.destination.name)
             self.assertEqual(len(plan.records), 2)
             self.assertEqual(plan.records[0]["type"], "session_meta")
             self.assertEqual(plan.records[1]["type"], "response_item")
@@ -567,14 +567,14 @@ class ClaudeTests(unittest.TestCase):
 
             extractor = MessageExtractor()
             messages = extractor.from_claude(session)
-            self.assertEqual(len(messages), 4)
+            self.assertEqual(len(messages), 3)
             self.assertEqual(messages[0].role, "user")
             self.assertIn("hello world", messages[0].text)
             self.assertEqual(messages[1].role, "assistant")
             self.assertIn("hi there", messages[1].text)
             self.assertEqual(messages[1].model, "claude-opus-4-7")
             self.assertTrue(messages[2].is_compaction)
-            self.assertTrue(messages[3].is_compaction)
+            self.assertIn("This session is being continued", messages[2].text)
 
             pi_store = PiStore(root / ".pi" / "agent")
             dcp_store = PiDcpStore(root / ".pi-dcp")
@@ -582,7 +582,7 @@ class ClaudeTests(unittest.TestCase):
             converter = ClaudeToPiConverter(claude_store, pi_store, dcp_store, factory)
             plan = converter.plan(session_id)
             self.assertTrue(plan.destination.name.endswith(f"{session_id}.jsonl"))
-            self.assertGreater(len(plan.records), 4)
+            self.assertGreaterEqual(len(plan.records), 4)
             self.assertEqual(plan.records[0].get("type"), "session")
 
     def test_claude_extraction_skips_abandoned_branch(self) -> None:
