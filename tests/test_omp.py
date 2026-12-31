@@ -50,8 +50,8 @@ from unisessions.cli import main
 
 OMP_SESSION = "019e0000-0000-7000-8000-000000000001"
 OMP_CWD = "/work/demo-app"
-# omp resolves /work/demo-app against the drive on Windows (C:\work\demo-app), as it does for any cwd.
-OMP_BUCKET = "--C--work-demo-app--" if sys.platform == "win32" else "--work-demo-app--"
+# omp resolves /work/demo-app against the drive on Windows (C:\work\demo-app when that is C:), as it does for any cwd.
+OMP_BUCKET = f"--{os.path.abspath(OMP_CWD)[0]}--work-demo-app--" if sys.platform == "win32" else "--work-demo-app--"
 
 
 def omp_entry(entry_type: str, entry_id: str, parent: str | None, **fields: object) -> dict[str, object]:

@@ -152,7 +152,7 @@ Both the thinking and the tool-call switches apply here. The extractor drops wha
 After generating STS-format traces, upload them to HuggingFace Hub:
 
 ```powershell
-# Install huggingface-cli
+# Install the hf command
 pip install -U huggingface_hub
 
 # Upload to a dataset

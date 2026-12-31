@@ -406,7 +406,8 @@ def encode_omp_cwd(cwd: str, *, home: Path | None = None, temp_root: Path | None
     target. A cwd that is not absolute on this platform (a Windows path read on Linux, say) has no
     canonical form here and is encoded as given.
     """
-    if not os.path.isabs(cwd):
+    # Python 3.13 stopped calling a Windows path without a drive (/work/app) absolute. omp still resolves it.
+    if not os.path.isabs(cwd) and not (os.name == "nt" and cwd[:1] in ("/", "\\")):
         return _encode_omp_absolute(cwd)
     canonical = _omp_canonical_path(cwd)
     # The temp root is checked first: it is the more specific root where it nests inside home.
