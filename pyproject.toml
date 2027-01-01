@@ -1,6 +1,6 @@
 [project]
 name = "unisessions"
-version = "0.6.0"
+version = "0.6.1"
 description = "Convert AI coding agent sessions between Claude Code, Codex, OpenCode, Pi, Antigravity, Devin, Windsurf, Grok, Factory and more, with tool calls and reasoning. CLI, SDK and MCP server."
 readme = "README.md"
 license = "MIT"
