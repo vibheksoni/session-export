@@ -96,13 +96,22 @@ def record_type(line: bytes) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
-def lines_between(path: Path, start: int, end: int) -> Iterator[bytes]:
-    """The lines of an uncompressed file from byte ``start`` up to ``end``."""
+def lines_between(path: Path, start: int, end: int | None) -> Iterator[bytes]:
+    """Read complete lines by decompressed byte offset, up to ``end`` or EOF."""
     with open_jsonl(path) as handle:
-        handle.seek(start)
+        if handle.seekable():
+            handle.seek(start)
+        else:
+            # A streaming zstd reader can only move forward.
+            remaining = start
+            while remaining > 0:
+                chunk = handle.read(min(remaining, 1 << 20))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
         for line in handle:
             start += len(line)
-            if start > end:
+            if end is not None and start > end:
                 return
             yield line
 
@@ -111,7 +120,7 @@ def count_records(path: Path, kind: str, start: int = 0, end: int | None = None)
     """How many lines of a JSONL file are records with this top-level ``type``."""
     canonical = b'{"type":"' + kind.encode("utf-8") + b'"'
     count = 0
-    for line in lines_between(path, start, path.stat().st_size if end is None else end):
+    for line in lines_between(path, start, end):
         if line.startswith(b'{"type":"'):
             count += line.startswith(canonical)
         elif not line.isspace() and record_type(line.strip()) == kind:
