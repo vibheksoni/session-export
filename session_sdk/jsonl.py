@@ -76,16 +76,20 @@ def record_type(line: bytes) -> str | None:
     it. Any other line is parsed. Listing reads gigabytes, and parsing is most of that time.
     """
     first = line.find(_TYPE_KEY)
-    if first == 1:
-        return line[9 : line.index(b'"', 9)].decode("utf-8", "replace")
     if first > 0:
-        if line.count(b"{", 0, first) == 1:
+        start = None
+        if first == 1 or line.count(b"{", 0, first) == 1:
             start = first + len(_TYPE_KEY)
-            return line[start : line.index(b'"', start)].decode("utf-8", "replace")
-        last = line.rfind(_TYPE_KEY)
-        if line.find(b"{", last) < 0 and line.count(b"}", last) == 1:
-            start = last + len(_TYPE_KEY)
-            return line[start : line.index(b'"', start)].decode("utf-8", "replace")
+        else:
+            last = line.rfind(_TYPE_KEY)
+            if line.find(b"{", last) < 0 and line.count(b"}", last) == 1:
+                start = last + len(_TYPE_KEY)
+        if start is not None:
+            end = line.find(b'"', start)
+            if end == -1:
+                return None
+            if line.find(b"\\", start, end) == -1:
+                return line[start:end].decode("utf-8", "replace")
     elif b'"type"' not in line:
         return None
     try:
