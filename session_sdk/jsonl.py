@@ -97,7 +97,7 @@ def record_type(line: bytes) -> str | None:
 
 
 def lines_between(path: Path, start: int, end: int | None) -> Iterator[bytes]:
-    """Read complete lines by decompressed byte offset, up to ``end`` or EOF."""
+    """The lines from byte ``start`` up to ``end``, or to EOF. Offsets count decompressed bytes."""
     with open_jsonl(path) as handle:
         if handle.seekable():
             handle.seek(start)
